@@ -107,6 +107,24 @@ func (s *Store) SetLeaderKnownPosition(p Position) error {
 	return nil
 }
 
+// AdvanceLeaderKnownPosition raises the leader-known position to p if p is
+// later. A follower calls it when it writes entries from the leader's stream
+// to its WAL, before applying them: the WAL already holds them durably, and
+// the takeover fence must judge the follower on them. The write is not
+// synced; after a crash the position is recovered from the WAL tail.
+func (s *Store) AdvanceLeaderKnownPosition(p Position) error {
+	s.posMu.Lock()
+	defer s.posMu.Unlock()
+	if s.streamKey == nil || !s.streamPos.Less(p) {
+		return nil
+	}
+	if err := s.db.Set(s.streamKey, encodePosition(p), pebble.NoSync); err != nil {
+		return fmt.Errorf("store: advance leader-known position: %w", err)
+	}
+	s.streamPos = p
+	return nil
+}
+
 // recordPositions adds the meta writes for a batch whose last entry is at tip:
 // the last applied term when tip is the new end of the log, and, for entries a
 // leader streamed or wrote (fromLeader), the leader-known position. It returns

@@ -85,6 +85,9 @@ type Client struct {
 	// with each FollowRequest (SetLastTermFn).
 	lastTerm atomic.Pointer[func() uint64]
 
+	// visible receives the leader's Visible declarations (SetVisibleFn).
+	visible atomic.Pointer[func(int64) error]
+
 	log peerLogger
 }
 
@@ -130,6 +133,13 @@ func (c *Client) SetLastHeard(term uint64, at time.Time) {
 // continues its own. It must describe the entry at the fromRev-1 the client
 // asks from: the follower applies a batch before the client asks for more.
 func (c *Client) SetLastTermFn(f func() uint64) { c.lastTerm.Store(&f) }
+
+// SetVisibleFn makes the client ask the leader for Visible declarations
+// and pass them to f: the follower then applies a batch once it is declared
+// committed rather than on its Commit message, which precedes the leader's
+// ACK wait (#442). With a leader that does not send them, batches are still
+// applied on Commit through applyFn.
+func (c *Client) SetVisibleFn(f func(seq int64) error) { c.visible.Store(&f) }
 
 // UploadedSeq returns the sequence up to which the leader last reported
 // object storage holds every entry, or 0 if it has not.
@@ -356,6 +366,8 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 			req.LastTerm, req.Proto = t, 1
 		}
 	}
+	visibleFn := c.visible.Load()
+	req.Visible = visibleFn != nil
 	stream, err := NewWalStreamClient(conn).Follow(streamCtx, req)
 	if err != nil {
 		return fromRev, silenced(err)
@@ -428,6 +440,9 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 	}()
 
 	var staged []wal.Entry
+	// A leader that sends Visible declarations sends one first; until then
+	// (and with an older leader, for good) a batch is applied on its Commit.
+	visibleMode, first := false, true
 	for {
 		// Block until at least one message or an error.
 		var msg *WalEntryMsg
@@ -451,6 +466,18 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 		}
 
 		for _, msg := range msgs {
+			if first {
+				first = false
+				visibleMode = msg.Visible && visibleFn != nil
+			}
+			if msg.Visible {
+				if visibleMode {
+					if err := (*visibleFn)(msg.CommitRevision); err != nil {
+						return fromRev, err
+					}
+				}
+				continue
+			}
 			if !msg.Commit {
 				e := MsgToEntry(msg)
 				// Reject before staging so an op this binary cannot apply never
@@ -503,8 +530,10 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 				return fromRev, silenced(err)
 			}
 			ackedSeq.Store(batch[len(batch)-1].Sequence())
-			if err := applyFn(batch); err != nil {
-				return fromRev, err
+			if !visibleMode {
+				if err := applyFn(batch); err != nil {
+					return fromRev, err
+				}
 			}
 			staged = staged[cut:]
 		}

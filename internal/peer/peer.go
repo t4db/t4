@@ -177,6 +177,9 @@ func marshalWalEntryMsg(m *WalEntryMsg) ([]byte, error) {
 	if m.Heartbeat {
 		buf[41] |= 1 << 2
 	}
+	if m.Visible {
+		buf[41] |= 1 << 3
+	}
 	binary.LittleEndian.PutUint32(buf[44:], uint32(kl))
 	binary.LittleEndian.PutUint64(buf[48:], uint64(m.CommitRevision))
 	binary.LittleEndian.PutUint64(buf[56:], uint64(m.CommitStartRevision))
@@ -204,6 +207,7 @@ func unmarshalWalEntryMsg(data []byte, m *WalEntryMsg) error {
 	m.Shutdown = data[41]&1 != 0
 	m.Commit = data[41]&(1<<1) != 0
 	m.Heartbeat = data[41]&(1<<2) != 0
+	m.Visible = data[41]&(1<<3) != 0
 	kl := int(binary.LittleEndian.Uint32(data[44:]))
 	m.CommitRevision = int64(binary.LittleEndian.Uint64(data[48:]))
 	m.CommitStartRevision = int64(binary.LittleEndian.Uint64(data[56:]))
@@ -247,6 +251,10 @@ type FollowRequest struct {
 	// continue its own there (DivergedError).
 	LastTerm uint64 `json:"last_term,omitempty"`
 	Proto    int    `json:"follow_proto,omitempty"`
+	// Visible asks the leader for Visible messages: the follower then
+	// applies a batch only once it is declared committed, not on its Commit
+	// message, which precedes the ACK wait. Older leaders ignore it.
+	Visible bool `json:"visible,omitempty"`
 }
 
 // AckMsg is sent by a follower to the leader on the bidi Follow stream to
@@ -286,6 +294,11 @@ type WalEntryMsg struct {
 	// UploadedSeq, on heartbeats, is the sequence up to which object storage
 	// holds every entry: followers delete their local WAL segments up to it.
 	UploadedSeq int64 `json:"uploaded_seq,omitempty"`
+	// Visible marks a message declaring entries up to CommitRevision
+	// committed: acknowledged and fenced, so a follower may apply them
+	// (#442). Sent only to followers that asked (FollowRequest.Visible), and
+	// first on their stream, which tells them this leader sends it.
+	Visible bool `json:"visible,omitempty"`
 }
 
 func EntryToMsg(e *wal.Entry) *WalEntryMsg {

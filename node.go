@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -330,6 +331,9 @@ type Node struct {
 
 	// follower-only (write forwarding); updated atomically when leader changes.
 	leaderCli atomic.Pointer[peer.Client]
+
+	// flog is the follower's log beyond what it applied (follower_log.go).
+	flog followerLog
 
 	// lease is this node's last successful lock write as leader (see
 	// lease.go); nil until it first holds the lock.
@@ -785,7 +789,15 @@ func Open(cfg Config) (*Node, error) {
 	// are uploaded, and Pebble writes without syncing, so a crash can lose
 	// entries that now exist only in the object store. Replay stops at such a
 	// gap and finishes after the object store replay below has filled it.
-	localErr := w.ReplayLocal(contiguousRecovery{db}, db.LastSequence())
+	// A cluster node may hold a follower's tail it acknowledged but was not
+	// yet told is committed (#442): replay only up to what it applied
+	// before, and keep the rest pending for the leader's declaration. A
+	// node that becomes leader replays the rest itself.
+	replayUpTo := int64(math.MaxInt64)
+	if cfg.PeerListenAddr != "" {
+		replayUpTo = readVisibleMark(cfg.DataDir)
+	}
+	pendingTail, localErr := replayLocalUpTo(w, contiguousRecovery{db}, db.LastSequence(), max(replayUpTo, db.LastSequence()))
 	localGap := errors.Is(localErr, errReplayGap)
 	if localErr != nil && !localGap {
 		w.Close()
@@ -948,7 +960,8 @@ func Open(cfg Config) (*Node, error) {
 	}
 
 	if localGap {
-		if err := w.ReplayLocal(contiguousRecovery{db}, db.LastSequence()); err != nil {
+		var err error
+		if pendingTail, err = replayLocalUpTo(w, contiguousRecovery{db}, db.LastSequence(), max(replayUpTo, db.LastSequence())); err != nil {
 			_ = w.Close()
 			_ = db.Close()
 			return nil, fmt.Errorf("t4: local WAL replay after object store replay: %w", err)
@@ -965,6 +978,8 @@ func Open(cfg Config) (*Node, error) {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	n := &Node{
+		flog: followerLog{pending: pendingTail.Entries,
+			walLast: istore.Position{Term: pendingTail.LastTerm, Seq: pendingTail.LastSeq}},
 		cfg:         cfg,
 		term:        term,
 		wal:         w,
@@ -2066,4 +2081,15 @@ func segmentPublished(ctx context.Context, obj object.Store, localPath, objectKe
 			wal.ErrSegmentConflict, objectKey, len(existing), localPath, len(local))
 	}
 	return nil
+}
+
+// replayLocalUpTo replays w's local entries up to upTo and returns those
+// above it (wal.WAL.ReplayLocalUpTo); a WALWriter without it replays all.
+func replayLocalUpTo(w WALWriter, db wal.RecoveryStore, afterSeq, upTo int64) (wal.LocalTail, error) {
+	if r, ok := w.(interface {
+		ReplayLocalUpTo(wal.RecoveryStore, int64, int64) (wal.LocalTail, error)
+	}); ok {
+		return r.ReplayLocalUpTo(db, afterSeq, upTo)
+	}
+	return wal.LocalTail{}, w.ReplayLocal(db, afterSeq)
 }
