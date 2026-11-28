@@ -736,6 +736,19 @@ func (n *Node) commitLoop(ctx context.Context) {
 			quorumEnd = time.Now()
 		}
 
+		// A node that may lack this batch must be fenced out of elections
+		// before the batch is exposed or acknowledged (#443): applied first,
+		// a reader here could see a write a new leader does not have. A
+		// failure stops this leader: the batch stays unapplied, and the next
+		// one would reuse its sequences. It only fails once the lock has been
+		// unwritable for fenceTimeout, past the end of this leader's lease.
+		if err == nil && fenceWrites && n.peerSrv != nil && (n.fenceNeeded(batch[len(batch)-1].entry.Sequence()) || n.flagStale()) {
+			last := batch[len(batch)-1].entry
+			if err = n.awaitFence(ctx, last.Sequence(), last.Revision, last.Term); err != nil && ctx.Err() != nil {
+				err = ctx.Err() // stopping, not a fault
+			}
+		}
+
 		// Apply all entries to Pebble as one batch (in order).
 		if err == nil {
 			dbEntries = dbEntries[:0]
@@ -765,17 +778,10 @@ func (n *Node) commitLoop(ctx context.Context) {
 		// leak stale pending revisions into a racing follow-up write.
 		n.clearPendingBatch(batch, err)
 
-		// A node that may lack this batch must be fenced out of elections
-		// before the batch is acknowledged. The batch is committed either
-		// way; a failure only withholds the acknowledgement.
-		ackErr := err
-		if err == nil && fenceWrites && n.peerSrv != nil && (n.fenceNeeded(batch[len(batch)-1].entry.Sequence()) || n.flagStale()) {
-			last := batch[len(batch)-1].entry
-			ackErr = n.awaitFence(ctx, last.Sequence(), last.Revision, last.Term)
-		}
 		// Followers that ask for it apply the batch only now (#442): before,
 		// a reader on a follower could see a write this leader then failed to
-		// acknowledge. A batch whose fence failed is declared with the next.
+		// acknowledge.
+		ackErr := err
 		if ackErr == nil && n.peerSrv != nil {
 			n.peerSrv.BroadcastVisible(batch[len(batch)-1].entry.Sequence())
 		}
