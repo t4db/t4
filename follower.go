@@ -15,7 +15,6 @@ import (
 	"github.com/t4db/t4/internal/metrics"
 	"github.com/t4db/t4/internal/peer"
 	istore "github.com/t4db/t4/internal/store"
-	"github.com/t4db/t4/internal/testhook"
 	"github.com/t4db/t4/internal/wal"
 )
 
@@ -24,19 +23,23 @@ import (
 func (n *Node) followLoop(bgCtx context.Context) {
 	lock := election.NewLock(n.cfg.ObjectStore, n.cfg.NodeID, n.cfg.AdvertisePeerAddr)
 	cli := n.peerCli
-	// fromRev is the next WAL/peer-stream sequence to request. The peer
+	// fromRev is the next WAL/peer-stream sequence to request: after the WAL
+	// tail, which may run past what is applied (followerLog). The peer
 	// protocol's FollowRequest.FromRevision is a sequence number (after the
-	// seq/rev split, Compact entries consume sequences but not revisions),
-	// so seed from LastSequence rather than CurrentRevision.
-	fromRev := n.db.Load().LastSequence() + 1
+	// seq/rev split, Compact entries consume sequences but not revisions).
+	if err := n.startFollowerLog(bgCtx); err != nil {
+		n.log.Errorf("t4: start follower log: %v — stopping", err)
+		n.stop(fmt.Errorf("t4: start follower log: %w", err))
+		return
+	}
+	fromRev := n.followFrom()
 	// lastTakeover is when the last non-graceful takeover attempt began.
 	var lastTakeover time.Time
-	// lastTrim is when local WAL segments were last trimmed (trimLocalWAL).
-	var lastTrim time.Time
 
 	for {
 		cli.SetLeaderGoneCheck(func(ctx context.Context) bool { return n.lockReleased(ctx, lock) })
-		cli.SetLastTermFn(func() uint64 { return n.db.Load().LastPosition().Term })
+		cli.SetLastTermFn(func() uint64 { return n.flog.tail.Term })
+		cli.SetVisibleFn(n.onVisible)
 		// A follower that heard the leader may take over knownTakeoverDelay
 		// after it last did (see mayTakeOver); try then, not only once
 		// FollowerMaxRetries reconnects have failed.
@@ -44,48 +47,14 @@ func (n *Node) followLoop(bgCtx context.Context) {
 		err := cli.Follow(
 			bgCtx,
 			fromRev,
+			n.writeFollowerBatch,
+			// A leader that does not declare batches committed: apply each on
+			// its Commit message, as before #442.
 			func(entries []wal.Entry) error {
-				// Followers must apply a contiguous revision stream. If the leader
-				// stream skips (or rewinds) a revision, force a full resync rather
-				// than silently advancing currentRev with holes.
-				for i, e := range entries {
-					if e.Sequence() != fromRev+int64(i) {
-						return peer.ErrResyncRequired
-					}
-				}
-				ptrs := make([]*wal.Entry, len(entries))
-				for i := range entries {
-					ptrs[i] = &entries[i]
-				}
-				if err := n.wal.AppendBatch(bgCtx, ptrs); err != nil {
-					return err
-				}
-				return nil
-			},
-			func(entries []wal.Entry) error {
-				if hook := testhook.BeforeFollowerApply.Load(); hook != nil {
-					(*hook)(entries)
-				}
-				if err := n.db.Load().Apply(entries); err != nil {
-					return err
-				}
-				n.maybeRecordRevisionSample(entries)
-				// Track the leader's term so attemptPromotion uses the correct
-				// floorTerm when calling TakeOver.  Without this, n.term stays at
-				// its Open() value and TakeOver backs off because it sees the
-				// current lock term as "already taken over at a higher term".
-				// The last entry in the batch has the highest-or-equal term.
-				n.observeTerm(entries[len(entries)-1].Term)
-				// Advance only after a successful apply so a reconnect retries
-				// from the start of the failed batch rather than skipping it.
-				fromRev = entries[len(entries)-1].Sequence() + 1
-				if time.Since(lastTrim) >= followerWALTrimInterval {
-					lastTrim = time.Now()
-					n.trimLocalWAL(min(cli.UploadedSeq(), fromRev-1))
-				}
-				return nil
+				return n.applyFollowerThrough(entries[len(entries)-1].Sequence())
 			},
 		)
+		fromRev = n.followFrom()
 
 		if bgCtx.Err() != nil {
 			return
@@ -98,7 +67,7 @@ func (n *Node) followLoop(bgCtx context.Context) {
 				n.stop(fmt.Errorf("t4: resync after divergence: %w", rerr))
 				return
 			}
-			fromRev = n.db.Load().LastSequence() + 1
+			fromRev = n.followFrom()
 			continue
 		}
 
@@ -127,6 +96,9 @@ func (n *Node) followLoop(bgCtx context.Context) {
 				n.log.Warnf("t4: %v — discarding this node's log for a checkpoint", rerr)
 				rerr = n.forcedResync(bgCtx, term)
 			}
+			if rerr == nil {
+				rerr = n.settlePending(bgCtx)
+			}
 			if rerr != nil {
 				n.log.Errorf("t4: follower S3 resync failed: %v — retrying", rerr)
 				select {
@@ -135,7 +107,7 @@ func (n *Node) followLoop(bgCtx context.Context) {
 					return
 				}
 			} else {
-				fromRev = n.db.Load().LastSequence() + 1
+				fromRev = n.followFrom()
 				// Wake any goroutines blocked in WaitForRevision that entered
 				// their wait loop while replayRemote was running. Recover does
 				// not broadcast, so without this they would sleep until the
@@ -487,6 +459,7 @@ func (n *Node) replaceFollowerWAL(bgCtx context.Context) error {
 	n.nextRev = newRev
 	n.nextSeq = newSeq
 	n.mu.Unlock()
+	n.resetFollowerLog()
 
 	n.log.Infof("t4: follower in-place resync complete (rev=%d seq=%d term=%d)", newRev, newSeq, n.currentTerm())
 	return nil

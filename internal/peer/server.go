@@ -62,6 +62,7 @@ type member struct {
 	graceful   bool      // the last stream ended with a GoodBye
 	baseSeq    int64     // the follower had every entry up to this when its stream opened
 	lastAck    int64     // highest sequence ACKed, kept after the stream ends
+	visible    bool      // the current stream receives Visible messages
 }
 
 type WaitMode string
@@ -116,6 +117,8 @@ type Server struct {
 	// prevTerm is the term of the entry at startRev-1: the log this leader
 	// inherited ends there, and a follower at that point must match it.
 	prevTerm uint64
+	// visibleSeq is the highest sequence declared committed (BroadcastVisible).
+	visibleSeq int64
 
 	// gracefulGoodbyes tracks followers that sent a GoodBye RPC before
 	// disconnecting. Their stream disconnect will not trigger DisconnectC.
@@ -179,7 +182,33 @@ func (s *Server) ConnectedFollowers() int {
 func (s *Server) SetStartRev(rev int64, prevTerm uint64) {
 	s.mu.Lock()
 	s.startRev, s.prevTerm = rev, prevTerm
+	s.visibleSeq = max(s.visibleSeq, rev-1) // the inherited log is committed
 	s.mu.Unlock()
+}
+
+// BroadcastVisible declares every entry up to seq committed: acknowledged as
+// the leader's policy requires and covered by the election fence. Followers
+// that asked for it apply up to seq only then (#442).
+func (s *Server) BroadcastVisible(seq int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if seq <= s.visibleSeq {
+		return
+	}
+	s.visibleSeq = seq
+	msg := &WalEntryMsg{Visible: true, CommitRevision: seq}
+	for id, ch := range s.followers {
+		if m := s.members[id]; m == nil || !m.visible {
+			continue
+		}
+		select {
+		case ch <- msg:
+		default:
+			s.log.Warnf("peer: follower %q too slow for visible signal — disconnecting to force resync at seq=%d", id, seq)
+			close(ch)
+			delete(s.followers, id)
+		}
+	}
 }
 
 // checkContinuesLog refuses a follower whose log does not continue this
@@ -329,7 +358,7 @@ func (s *Server) Broadcast(e *wal.Entry) {
 		case ch <- EntryToMsg(e):
 		default:
 			// Channel full: close it so Follow returns an error and the follower
-			// reconnects from its last applied revision, re-fetching the gap
+			// reconnects from its WAL tail, re-fetching the gap
 			// from the ring buffer. Silently dropping the entry and continuing
 			// would leave the follower with a permanent hole.
 			s.log.Warnf("peer: follower %q too slow — disconnecting to force resync at seq=%d", id, e.Sequence())
@@ -539,8 +568,8 @@ func (s *Server) Follow(req *FollowRequest, stream WalStream_FollowServer) error
 		m = &member{}
 		s.members[req.NodeID] = m
 	}
-	*m = member{connected: true, heartbeats: req.Heartbeats, baseSeq: req.FromRevision - 1, lastAck: m.lastAck}
-	term := s.term
+	*m = member{connected: true, heartbeats: req.Heartbeats, baseSeq: req.FromRevision - 1, lastAck: m.lastAck, visible: req.Visible}
+	term, visible := s.term, s.visibleSeq
 	var maxSent int64
 	if len(snapshot) > 0 {
 		maxSent = snapshot[len(snapshot)-1].Sequence()
@@ -630,6 +659,12 @@ func (s *Server) Follow(req *FollowRequest, stream WalStream_FollowServer) error
 	// ticker also drives the ACK progress check for every follower.
 	tick := time.NewTicker(HeartbeatInterval)
 	defer tick.Stop()
+	// First on the stream, so the follower knows this leader sends them.
+	if req.Visible {
+		if err := stream.Send(&WalEntryMsg{Visible: true, CommitRevision: visible}); err != nil {
+			return err
+		}
+	}
 	if req.Heartbeats {
 		if err := stream.Send(s.heartbeat(term)); err != nil {
 			return err
@@ -661,12 +696,13 @@ func (s *Server) Follow(req *FollowRequest, stream WalStream_FollowServer) error
 				// re-fetches the missed entries from the ring buffer.
 				return fmt.Errorf("follower stream closed: too slow, reconnect required")
 			}
-			// Invariant: non-commit messages are produced by EntryToMsg and
-			// must carry a non-zero sequence ID.
-			if !msg.Commit && msg.ID <= maxSent {
+			// Invariant: entry messages are produced by EntryToMsg and must
+			// carry a non-zero sequence ID.
+			entry := !msg.Commit && !msg.Visible
+			if entry && msg.ID <= maxSent {
 				continue
 			}
-			if !msg.Commit {
+			if entry {
 				maxSent = msg.ID
 			}
 			if err := stream.Send(msg); err != nil {

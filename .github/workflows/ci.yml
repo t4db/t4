@@ -414,4 +414,6 @@ jobs:
         run: go mod download
 
       - name: Test (race)
-        run: go test -race -timeout 360s -count=1 ./...
+        # The root package alone measured 359.8 s of the 360 s this allowed;
+        # same reasoning and limit as the unit job's -timeout above.
+        run: go test -race -timeout 15m -count=1 ./...

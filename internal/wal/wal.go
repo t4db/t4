@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -237,36 +238,59 @@ func (w *WAL) discardEmptyActiveLocked() {
 // split because Compact entries share their Revision with the preceding
 // data write but have a distinct Sequence.
 func (w *WAL) ReplayLocal(db RecoveryStore, afterSeq int64) error {
+	_, err := w.ReplayLocalUpTo(db, afterSeq, math.MaxInt64)
+	return err
+}
+
+// LocalTail is what ReplayLocalUpTo left unapplied, and the last entry in
+// the local WAL (zero if it is empty).
+type LocalTail struct {
+	Entries  []Entry
+	LastTerm uint64
+	LastSeq  int64
+}
+
+// ReplayLocalUpTo is ReplayLocal for entries with sequence <= upTo, and
+// returns the entries above upTo instead of recovering them: a follower's
+// tail that the leader has not yet declared committed (visible).
+func (w *WAL) ReplayLocalUpTo(db RecoveryStore, afterSeq, upTo int64) (LocalTail, error) {
+	var lt LocalTail
 	paths, err := LocalSegments(w.dir)
 	if err != nil {
-		return err
+		return lt, err
 	}
 	for _, path := range paths {
 		sr, closer, err := OpenSegmentFile(path)
 		if err != nil {
-			return err
+			return lt, err
 		}
 		entries, readErr := sr.ReadAll()
 		closer()
 		if errors.Is(readErr, ErrUnknownOp) {
-			return fmt.Errorf("wal: replay local segment %q: %w", path, readErr)
+			return lt, fmt.Errorf("wal: replay local segment %q: %w", path, readErr)
 		}
 		if readErr != nil {
 			w.log.Warnf("wal: partial local segment %q: %v", path, readErr)
 		}
 		var applicable []Entry
 		for _, e := range entries {
-			if e.Sequence() > afterSeq {
+			if seq := e.Sequence(); seq >= lt.LastSeq {
+				lt.LastTerm, lt.LastSeq = e.Term, seq
+			}
+			switch seq := e.Sequence(); {
+			case seq > upTo:
+				lt.Entries = append(lt.Entries, *e)
+			case seq > afterSeq:
 				applicable = append(applicable, *e)
 			}
 		}
 		if len(applicable) > 0 {
 			if err := db.Recover(applicable); err != nil {
-				return err
+				return lt, err
 			}
 		}
 	}
-	return nil
+	return lt, nil
 }
 
 // Option configures a WAL.

@@ -245,6 +245,9 @@ func (n *Node) recoverLocalWALBeforeLeadership(walDir string) error {
 	if appliedSeq := n.db.Load().LastSequence(); maxSeq > appliedSeq {
 		return fmt.Errorf("t4: refusing leadership: local WAL sequence %d is ahead of Pebble sequence %d after replay", maxSeq, appliedSeq)
 	}
+	// A new leader adopts its whole log, including what it held as a
+	// follower without a commit declaration: the replay above applied it.
+	n.flog.pending = nil
 	return nil
 }
 
@@ -769,6 +772,12 @@ func (n *Node) commitLoop(ctx context.Context) {
 		if err == nil && fenceWrites && n.peerSrv != nil && (n.fenceNeeded(batch[len(batch)-1].entry.Sequence()) || n.flagStale()) {
 			last := batch[len(batch)-1].entry
 			ackErr = n.awaitFence(ctx, last.Sequence(), last.Revision, last.Term)
+		}
+		// Followers that ask for it apply the batch only now (#442): before,
+		// a reader on a follower could see a write this leader then failed to
+		// acknowledge. A batch whose fence failed is declared with the next.
+		if ackErr == nil && n.peerSrv != nil {
+			n.peerSrv.BroadcastVisible(batch[len(batch)-1].entry.Sequence())
 		}
 
 		// Signal all callers, stamping the phase timings first. await turns
