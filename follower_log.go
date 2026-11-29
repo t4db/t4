@@ -1,6 +1,7 @@
 package t4
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -64,19 +65,42 @@ func writeVisibleMark(dataDir string, seq int64) error {
 // position's last write may have been lost in a crash. Entries replayed
 // from object storage or a checkpoint do not count: a node behind the fence
 // may not use them to pass it.
-func (n *Node) startFollowerLog() {
-	db := n.db.Load()
-	n.flog.pending = dropApplied(n.flog.pending, db.LastSequence())
-	n.flog.tail = db.LastPosition()
-	if n.flog.tail.Less(n.flog.walLast) {
-		n.flog.tail = n.flog.walLast
-	}
-	if n.flog.walLast.Seq > 0 {
-		if err := db.AdvanceLeaderKnownPosition(n.flog.walLast); err != nil {
+func (n *Node) startFollowerLog(bgCtx context.Context) error {
+	if walLast := n.flog.walLast; walLast.Seq > 0 {
+		if err := n.db.Load().AdvanceLeaderKnownPosition(walLast); err != nil {
 			n.log.Warnf("t4: raise leader-known position to the WAL tail: %v", err)
 		}
 	}
-	n.flog.walLast = istore.Position{}
+	n.flog.tail, n.flog.walLast = n.flog.walLast, istore.Position{}
+	if err := n.settlePending(bgCtx); err != nil {
+		return err
+	}
+	if last := n.db.Load().LastPosition(); n.flog.tail.Less(last) {
+		n.flog.tail = last
+	}
+	return nil
+}
+
+// settlePending drops the pending entries an object-storage replay applied
+// meanwhile. Their WAL copies must be what was applied: if the pending entry
+// at the store's last sequence has the store's term there, the two logs
+// match up to it. Otherwise the WAL may hold entries of a deposed leader that
+// the winner never had, which a later replay up to the visible mark would
+// apply, so it is replaced; object storage holds everything up to what the
+// replay applied.
+func (n *Node) settlePending(bgCtx context.Context) error {
+	last := n.db.Load().LastPosition()
+	if len(n.flog.pending) == 0 || n.flog.pending[0].Sequence() > last.Seq {
+		return nil
+	}
+	for _, e := range n.flog.pending {
+		if e.Sequence() == last.Seq && e.Term == last.Term {
+			n.flog.pending = dropApplied(n.flog.pending, last.Seq)
+			return nil
+		}
+	}
+	n.log.Warnf("t4: object storage replay passed this node's unapplied WAL tail (from seq %d) and cannot vouch for it — replacing the local WAL", n.flog.pending[0].Sequence())
+	return n.replaceFollowerWAL(bgCtx)
 }
 
 // resetFollowerLog forgets a pending tail its WAL no longer holds, after the
@@ -90,12 +114,9 @@ func (n *Node) resetFollowerLog() {
 }
 
 // followFrom returns the sequence the follower asks the leader for next:
-// after its WAL tail, so nothing is written twice. Entries an object-storage
-// replay applied meanwhile are dropped from the pending tail.
+// after its WAL tail, so nothing is written twice.
 func (n *Node) followFrom() int64 {
-	db := n.db.Load()
-	n.flog.pending = dropApplied(n.flog.pending, db.LastSequence())
-	if last := db.LastPosition(); n.flog.tail.Less(last) {
+	if last := n.db.Load().LastPosition(); n.flog.tail.Less(last) {
 		n.flog.tail = last
 	}
 	return n.flog.tail.Seq + 1

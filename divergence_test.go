@@ -305,3 +305,159 @@ func TestFollowerRestartKeepsUnackedTailHidden(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// TestRestartedFollowerDropsTailOfDeposedLeader (#442): follower B goes down
+// holding an entry its leader A never got fenced. C takes over without it and
+// writes past it. On restart, object-storage replay applies C's history over
+// B's unapplied tail: B must not keep that entry in its WAL, where a replay
+// up to its visible mark could later apply it.
+func TestRestartedFollowerDropsTailOfDeposedLeader(t *testing.T) {
+	shared := object.NewMem()
+	type member struct {
+		cfg   Config
+		node  *Node
+		store *gatedStore
+		proxy *blockableProxyLocal
+	}
+	members := make([]*member, 3)
+	for i := range members {
+		listen := freeAddrLocal(t)
+		m := &member{proxy: newBlockableProxyLocal(t, listen), store: newGatedStore(shared)}
+		m.cfg = Config{
+			DataDir: t.TempDir(), ObjectStore: m.store, NodeID: fmt.Sprintf("drop-node-%d", i),
+			PeerListenAddr: listen, AdvertisePeerAddr: m.proxy.Addr(), FollowerMaxRetries: 2, PeerBufferSize: 1000,
+			SegmentMaxAge: time.Hour, CheckpointInterval: time.Hour, LeaderWatchInterval: minLeaderWatchInterval,
+		}
+		n, err := Open(m.cfg)
+		if err != nil {
+			t.Fatalf("open node %d: %v", i, err)
+		}
+		m.node = n
+		members[i] = m
+	}
+	t.Cleanup(func() {
+		for _, m := range members {
+			if m.node != nil {
+				_ = m.node.Close()
+			}
+		}
+	})
+	var all []*Node
+	for _, m := range members {
+		all = append(all, m.node)
+	}
+	leaderNode := waitForLeaderNodeLocal(t, all, 10*time.Second)
+	var a, b, c *member
+	for _, m := range members {
+		switch {
+		case m.node == leaderNode:
+			a = m
+		case b == nil:
+			b = m
+		default:
+			c = m
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	warm, err := a.node.Put(ctx, "/warm", []byte("v"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []*member{b, c} {
+		if err := m.node.WaitForRevision(ctx, warm); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// As in TestFollowerWithUnfencedTailResyncsAfterTakeover, B writes /tail
+	// but A cannot fence it; then B goes down with it, and A dies.
+	if err := c.node.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c.node = nil
+	bWAL := filepath.Join(b.cfg.DataDir, "wal")
+	before, err := wal.MaxSequence(bWAL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.store.block()
+	go func() {
+		putCtx, putCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer putCancel()
+		_, _ = a.node.Put(putCtx, "/tail", []byte("unfenced"), 0)
+	}()
+	for {
+		if seq, _ := wal.MaxSequence(bWAL); seq > before {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("B never wrote the unfenced entry")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := b.node.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b.node = nil
+	if !walHasKey(t, bWAL, "/tail") {
+		t.Fatal("B's WAL lacks /tail; the test did not set up the tail")
+	}
+	a.proxy.block()
+
+	// C takes over without /tail and writes past it; with no follower
+	// connected, each write reaches object storage before it is acknowledged.
+	if c.node, err = Open(c.cfg); err != nil {
+		t.Fatalf("reopen C: %v", err)
+	}
+	if got := waitForLeaderNodeLocal(t, []*Node{c.node}, 60*time.Second); got != c.node {
+		t.Fatal("C did not take over")
+	}
+	var last int64
+	for i := 1; i <= 3; i++ {
+		if last, err = c.node.Put(ctx, fmt.Sprintf("/new/%d", i), []byte("v"), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if b.node, err = Open(b.cfg); err != nil {
+		t.Fatalf("reopen B: %v", err)
+	}
+	if err := b.node.WaitForRevision(ctx, last); err != nil {
+		t.Fatal(err)
+	}
+	if kv, _ := b.node.Get("/tail"); kv != nil {
+		t.Fatal("restarted B exposed an entry its leader never acknowledged")
+	}
+	// Open's replay already reached C's last write; the follow loop settles
+	// the WAL tail as it starts.
+	for walHasKey(t, bWAL, "/tail") {
+		if ctx.Err() != nil {
+			t.Fatal("restarted B kept a deposed leader's entry in its WAL under C's history")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// walHasKey reports whether a local WAL directory holds an entry for key.
+func walHasKey(t *testing.T, dir, key string) bool {
+	t.Helper()
+	paths, err := wal.LocalSegments(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range paths {
+		sr, closer, err := wal.OpenSegmentFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, _ := sr.ReadAll()
+		closer()
+		for _, e := range entries {
+			if e.Key == key {
+				return true
+			}
+		}
+	}
+	return false
+}

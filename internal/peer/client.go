@@ -81,8 +81,8 @@ type Client struct {
 	// uploadedSeq is the last UploadedSeq the leader's heartbeats carried.
 	uploadedSeq atomic.Int64
 
-	// lastTerm returns the term of the follower's last applied entry, sent
-	// with each FollowRequest (SetLastTermFn).
+	// lastTerm returns the term of the follower's last WAL entry, sent with
+	// each FollowRequest (SetLastTermFn).
 	lastTerm atomic.Pointer[func() uint64]
 
 	// visible receives the leader's Visible declarations (SetVisibleFn).
@@ -124,14 +124,10 @@ func (c *Client) SetLastHeard(term uint64, at time.Time) {
 	c.heardNano.Store(at.UnixNano())
 }
 
-// SetLeaderGoneCheck installs a check that Follow runs after each failed
-// attempt. When it reports that the leader has left for good, Follow returns
-// ErrLeaderShutdown at once instead of retrying a dead address. Must not be
-// called while Follow runs.
-// SetLastTermFn sets how the client reads the term of the follower's last
-// applied entry, which lets the leader check that the follower's log
+// SetLastTermFn sets how the client reads the term of the last entry in the
+// follower's WAL, which lets the leader check that the follower's log
 // continues its own. It must describe the entry at the fromRev-1 the client
-// asks from: the follower applies a batch before the client asks for more.
+// asks from: the follower writes a batch to its WAL before it asks for more.
 func (c *Client) SetLastTermFn(f func() uint64) { c.lastTerm.Store(&f) }
 
 // SetVisibleFn makes the client ask the leader for Visible declarations
@@ -145,6 +141,10 @@ func (c *Client) SetVisibleFn(f func(seq int64) error) { c.visible.Store(&f) }
 // object storage holds every entry, or 0 if it has not.
 func (c *Client) UploadedSeq() int64 { return c.uploadedSeq.Load() }
 
+// SetLeaderGoneCheck installs a check that Follow runs after each failed
+// attempt. When it reports that the leader has left for good, Follow returns
+// ErrLeaderShutdown at once instead of retrying a dead address. Must not be
+// called while Follow runs.
 func (c *Client) SetLeaderGoneCheck(f func(context.Context) bool) {
 	c.leaderGone = f
 }

@@ -358,7 +358,7 @@ func (s *Server) Broadcast(e *wal.Entry) {
 		case ch <- EntryToMsg(e):
 		default:
 			// Channel full: close it so Follow returns an error and the follower
-			// reconnects from its last applied revision, re-fetching the gap
+			// reconnects from its WAL tail, re-fetching the gap
 			// from the ring buffer. Silently dropping the entry and continuing
 			// would leave the follower with a permanent hole.
 			s.log.Warnf("peer: follower %q too slow — disconnecting to force resync at seq=%d", id, e.Sequence())

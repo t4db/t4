@@ -27,7 +27,11 @@ func (n *Node) followLoop(bgCtx context.Context) {
 	// tail, which may run past what is applied (followerLog). The peer
 	// protocol's FollowRequest.FromRevision is a sequence number (after the
 	// seq/rev split, Compact entries consume sequences but not revisions).
-	n.startFollowerLog()
+	if err := n.startFollowerLog(bgCtx); err != nil {
+		n.log.Errorf("t4: start follower log: %v — stopping", err)
+		n.stop(fmt.Errorf("t4: start follower log: %w", err))
+		return
+	}
 	fromRev := n.followFrom()
 	// lastTakeover is when the last non-graceful takeover attempt began.
 	var lastTakeover time.Time
@@ -91,6 +95,9 @@ func (n *Node) followLoop(bgCtx context.Context) {
 			if term, ok := replayDiverged(rerr, n.currentTerm()); ok {
 				n.log.Warnf("t4: %v — discarding this node's log for a checkpoint", rerr)
 				rerr = n.forcedResync(bgCtx, term)
+			}
+			if rerr == nil {
+				rerr = n.settlePending(bgCtx)
 			}
 			if rerr != nil {
 				n.log.Errorf("t4: follower S3 resync failed: %v — retrying", rerr)
