@@ -279,3 +279,38 @@ func TestNoHeartbeatsForOldFollower(t *testing.T) {
 		}
 	}
 }
+
+func TestWaitForVoters(t *testing.T) {
+	voters := []string{"leader", "v1", "v2", "v3", "v4"}
+	srv := NewServer(16, 0, nil)
+	srv.mu.Lock()
+	srv.followerAckRevs["learner"] = 9 // a learner's ACK never counts
+	srv.followerAckRevs["v1"] = 9
+	srv.members["v2"] = &member{lastAck: 9} // ACKed, then left: still holds it
+	srv.followerAckRevs["v3"] = 8
+	srv.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.WaitForVoters(ctx, 9, voters, 3) }()
+
+	select {
+	case err := <-done:
+		t.Fatalf("returned with 2 of 3 voter ACKs: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	srv.mu.Lock()
+	srv.followerAckRevs["v3"] = 9
+	srv.mu.Unlock()
+	srv.notifyACK()
+	if err := <-done; err != nil {
+		t.Fatalf("WaitForVoters: %v", err)
+	}
+
+	short, cancelShort := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancelShort()
+	if err := srv.WaitForVoters(short, 10, voters, 3); err != context.DeadlineExceeded {
+		t.Fatalf("without a majority got %v, want the context's deadline", err)
+	}
+}

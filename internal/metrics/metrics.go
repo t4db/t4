@@ -79,6 +79,10 @@ var (
 	// ("voter" or "learner"). Only the leader sets it.
 	ClusterMembers *prometheus.GaugeVec
 
+	// CommitWaitingForMajority is 1 while a leader in majority mode has
+	// waited over a second for a majority of voters to hold a batch.
+	CommitWaitingForMajority prometheus.Gauge
+
 	// WALUploadsTotal counts WAL segments successfully uploaded to S3.
 	WALUploadsTotal prometheus.Counter
 
@@ -264,6 +268,11 @@ func Register(reg prometheus.Registerer) {
 			Help: "Members in the cluster membership the leader records, by role (voter or learner). Set on the leader only.",
 		}, []string{"role"})
 
+		CommitWaitingForMajority = prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "t4_commit_waiting_for_majority",
+			Help: "1 while the leader, in majority mode, has waited over a second for a majority of voters to hold a batch; writes are stalled.",
+		})
+
 		ReplicationDegraded = prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "t4_replication_degraded",
 			Help: "1 when the leader cannot meet its follower ACK target and is flushing each batch to object storage before acknowledging.",
@@ -388,6 +397,7 @@ func Register(reg prometheus.Registerer) {
 			Role,
 			ReplicationDegraded,
 			ClusterMembers,
+			CommitWaitingForMajority,
 			WALUploadsTotal,
 			WALUploadErrors,
 			WALUploadConflicts,

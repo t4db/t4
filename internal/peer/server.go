@@ -499,6 +499,46 @@ func (s *Server) WaitForFollowers(ctx context.Context, rev int64, mode WaitMode)
 	}
 }
 
+// WaitForVoters blocks until need of voters (node IDs) hold rev, or ctx
+// ends. Only voters count, connected or not: one that ACKed rev and then left
+// still holds it. Other followers' ACKs do not count. It sets the
+// CommitWaitingForMajority gauge while it has waited more than a second.
+func (s *Server) WaitForVoters(ctx context.Context, rev int64, voters []string, need int) error {
+	slow := time.NewTimer(time.Second)
+	defer slow.Stop()
+	slowC, stalled := slow.C, false
+	defer func() {
+		if stalled {
+			metrics.CommitWaitingForMajority.Set(0)
+		}
+	}()
+	for {
+		s.mu.Lock()
+		acked := 0
+		for _, id := range voters {
+			has := s.followerAckRevs[id]
+			if m := s.members[id]; m != nil {
+				has = max(has, m.lastAck)
+			}
+			if has >= rev {
+				acked++
+			}
+		}
+		s.mu.Unlock()
+		if acked >= need {
+			return nil
+		}
+		select {
+		case <-s.ackNotify:
+		case <-slowC:
+			slowC, stalled = nil, true
+			metrics.CommitWaitingForMajority.Set(1)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // ReplicationSatisfiable reports whether the followers connected right now
 // could meet mode's ACK target. When it returns false a committed write is
 // durable only where the leader itself puts it: nothing is replicated, so

@@ -84,6 +84,8 @@ func (n *Node) membershipLoop(ctx context.Context) {
 			continue
 		}
 		next, why := nextMembership(cur, self, n.peerSrv.Members(), caughtUp, start, time.Now())
+		next, why = ownTermFirst(cur, next, why, n.cfg.FollowerWaitMode == FollowerWaitMajority,
+			n.db.Load().LastPosition().Term, n.currentTerm())
 		// Sampled after the snapshot: a learner is caught up once its ACKs
 		// reach where the leader was a tick earlier.
 		caughtUp = n.db.Load().LastSequence()
@@ -211,4 +213,46 @@ func nextMembership(cur Membership, self Member, peers []peer.MemberInfo, caught
 		}
 	}
 	return cur, ""
+}
+
+// ownTermFirst holds back a membership change in majority mode until the
+// leader has applied an entry of its own term, and writes the record unchanged
+// to get one. This is Raft's fix for single-server changes: a change the
+// previous leader appended but never committed may count on a majority that
+// does not overlap the one this leader's change would use.
+func ownTermFirst(cur, next Membership, why string, majority bool, lastTerm, term uint64) (Membership, string) {
+	if why == "" || !majority || len(cur.Voters) == 0 || lastTerm >= term {
+		return next, why
+	}
+	return cur, "commit an entry of this term before changing membership"
+}
+
+// majorityVoters returns the voters whose majority must hold a batch in
+// majority mode, or nil while the mode is off or not active: the record
+// needs at least minAutoVoters voters including this leader, so a cluster
+// that is still forming keeps the quorum behaviour and its object storage
+// fallback.
+func (n *Node) majorityVoters() []string {
+	if n.cfg.FollowerWaitMode != FollowerWaitMajority || n.peerSrv == nil {
+		return nil
+	}
+	m, err := n.Members()
+	if err != nil || len(m.Voters) < minAutoVoters ||
+		!slices.ContainsFunc(m.Voters, func(v Member) bool { return v.ID == n.cfg.NodeID }) {
+		return nil
+	}
+	ids := make([]string, len(m.Voters))
+	for i, v := range m.Voters {
+		ids[i] = v.ID
+	}
+	return ids
+}
+
+// waitMode is the peer wait mode for batches outside majority mode, which
+// falls back to quorum until it is active.
+func (n *Node) waitMode() peer.WaitMode {
+	if n.cfg.FollowerWaitMode == FollowerWaitMajority {
+		return peer.WaitQuorum
+	}
+	return peer.WaitMode(n.cfg.FollowerWaitMode)
 }

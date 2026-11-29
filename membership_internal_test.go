@@ -84,3 +84,32 @@ func TestNextMembership(t *testing.T) {
 		})
 	}
 }
+
+func TestOwnTermFirst(t *testing.T) {
+	cur := Membership{Voters: []Member{{ID: "a"}, {ID: "b"}, {ID: "c"}}}
+	next := Membership{Voters: cur.Voters, Learners: []Member{{ID: "d"}}}
+	const change = "add d as learner"
+	cases := []struct {
+		name     string
+		cur      Membership
+		why      string
+		majority bool
+		lastTerm uint64
+		want     Membership
+		wantWhy  string
+	}{
+		{"own term applied", cur, change, true, 5, next, change},
+		{"quorum mode", cur, change, false, 4, next, change},
+		{"bootstrap", Membership{}, change, true, 4, next, change},
+		{"no change", cur, "", true, 4, next, ""},
+		{"previous term", cur, change, true, 4, cur, "commit an entry of this term before changing membership"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, why := ownTermFirst(tc.cur, next, tc.why, tc.majority, tc.lastTerm, 5)
+			if why != tc.wantWhy || !slices.Equal(got.Learners, tc.want.Learners) {
+				t.Fatalf("got %+v %q, want %+v %q", got, why, tc.want, tc.wantWhy)
+			}
+		})
+	}
+}

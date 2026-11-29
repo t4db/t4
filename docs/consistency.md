@@ -11,6 +11,7 @@ A write is **durably acknowledged** when the following conditions are met:
 | Mode | Condition |
 |---|---|
 | **Cluster (default)** | The entry is fsynced to the leader's WAL **and** ACKed by all connected followers before the write returns. The entry exists on at least two nodes' WALs before the caller sees success. |
+| **Cluster, `FollowerWaitMode=majority`** | Once the [cluster membership](operations.md#cluster-membership) has at least three voters including the leader: the entry is fsynced to the WAL of a majority of the voters, the leader included. Learners do not count, and object storage never stands in for a voter: without a majority, writes wait. Until then, as the default. |
 | **Single-node with S3** | The entry is fsynced to the local WAL **and** the WAL segment has been uploaded to S3 (synchronous upload, default). |
 | **Single-node, `WALSyncUpload=false`** | The entry is fsynced to local disk only. The segment is uploaded asynchronously. Up to one segment's worth of acknowledged writes can be lost if the node fails before upload. |
 
@@ -151,6 +152,7 @@ The leader cannot renew the lock, but it keeps hearing its followers, and none o
 - Leader falls back to single-node mode — writes are acknowledged with leader-only durability.
 - WAL uploads to S3 continue asynchronously.
 - When followers reconnect they resync from the leader's ring buffer or from S3.
+- With `FollowerWaitMode=majority` and three or more voters, writes wait instead until a majority of voters is back.
 
 ---
 

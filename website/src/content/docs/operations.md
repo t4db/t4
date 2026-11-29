@@ -270,6 +270,18 @@ under a new ID joins as a new member, and its old ID is removed after the timeou
 Nothing depends on the membership yet: replication and leader election work as described above. It is groundwork for
 a majority-based replication mode.
 
+### Majority mode
+
+With `--follower-wait-mode majority`, the leader acknowledges a write once a majority of the recorded voters, itself
+included, hold it in their WAL. Learners' ACKs do not count, and object storage never stands in for a voter: a cluster
+that has lost its voter majority stops acknowledging writes until enough voters return, where the default `quorum`
+mode would keep going by uploading each batch to object storage. Writes that time out on the client stay queued and
+commit once a majority is back. `t4_commit_waiting_for_majority` is 1 while writes are stalled this way.
+
+The mode applies once the membership has at least three voters, the leader among them; a cluster that is still
+forming behaves as in `quorum` mode. The leader's setting is the one that applies, so set it on every node. Leader
+election still goes through the object-storage lock.
+
 ### Scaling down
 
 Close the nodes you want to remove. The remaining nodes continue without any configuration change. If the leader is
@@ -628,6 +640,7 @@ The dashboard contains eight sections:
 | `t4_role`                        | gauge     | `role`    | 1 for the active role (`leader`/`follower`/`single`)                                                  |
 | `t4_replication_degraded`        | gauge     | —         | 1 while the leader flushes each batch to S3 for lack of follower ACKs                                 |
 | `t4_cluster_members`             | gauge     | `role`    | Members of the recorded cluster membership by role (`voter`/`learner`); leader only                   |
+| `t4_commit_waiting_for_majority` | gauge     | —         | 1 while writes wait for a majority of voters (majority mode)                                          |
 | `t4_wal_uploads_total`           | counter   | —         | WAL segments successfully uploaded                                                                    |
 | `t4_wal_upload_errors_total`     | counter   | —         | Failed WAL segment uploads                                                                            |
 | `t4_wal_upload_conflicts_total`  | counter   | —         | WAL segment uploads skipped because the object already existed                                        |

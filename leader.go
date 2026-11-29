@@ -668,13 +668,17 @@ func (n *Node) commitLoop(ctx context.Context) {
 			entries = append(entries, &req.entry)
 		}
 
+		// In majority mode, once active, a batch is durable on a majority of
+		// the recorded voters and object storage never stands in for them.
+		voters := n.majorityVoters()
+
 		// Decide this batch's durability before appending it. A quorum ACK is
 		// what normally makes a write survive this node, so when too few
 		// followers are connected to produce one, the write has to reach
 		// object storage before it is acknowledged instead. Without this the
 		// leader would keep acknowledging writes whose only copy is a local
 		// disk it was never promised would outlive the process.
-		if want := n.replicationDegraded(); want != degraded {
+		if want := voters == nil && n.replicationDegraded(); want != degraded {
 			if setter, ok := n.wal.(interface{ SetSyncUpload(bool) }); ok {
 				setter.SetSyncUpload(want)
 				degraded = want
@@ -725,7 +729,14 @@ func (n *Node) commitLoop(ctx context.Context) {
 			// proceed anyway — the entry is already durable in the leader's
 			// WAL and will be replayed by followers when they reconnect.
 			quorumStart = time.Now()
-			if waitErr := n.peerSrv.WaitForFollowers(ctx, maxRev, peer.WaitMode(n.cfg.FollowerWaitMode)); waitErr != nil {
+			var waitErr error
+			if voters != nil {
+				// No availability exception here: without a majority, wait.
+				waitErr = n.peerSrv.WaitForVoters(ctx, maxRev, voters, len(voters)/2)
+			} else {
+				waitErr = n.peerSrv.WaitForFollowers(ctx, maxRev, n.waitMode())
+			}
+			if waitErr != nil {
 				err = waitErr
 			}
 			// Election fence (lease.go): give every connected follower a
@@ -836,7 +847,7 @@ func (n *Node) replicationDegraded() bool {
 	if n.peerSrv == nil || n.cfg.ObjectStore == nil {
 		return false
 	}
-	mode := peer.WaitMode(n.cfg.FollowerWaitMode)
+	mode := n.waitMode()
 	if mode != peer.WaitNone && n.peerSrv.ConnectedFollowers() == 0 {
 		return true
 	}

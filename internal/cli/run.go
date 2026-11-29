@@ -122,9 +122,9 @@ func runCmd() *cobra.Command {
 				return fmt.Errorf("--wal-sync-upload must be \"true\" or \"false\", got %q", walSyncUpload)
 			}
 			switch t4.FollowerWaitMode(followerWaitMode) {
-			case "", t4.FollowerWaitNone, t4.FollowerWaitQuorum, t4.FollowerWaitAll:
+			case "", t4.FollowerWaitNone, t4.FollowerWaitQuorum, t4.FollowerWaitAll, t4.FollowerWaitMajority:
 			default:
-				return fmt.Errorf("--follower-wait-mode must be one of \"none\", \"quorum\", or \"all\", got %q", followerWaitMode)
+				return fmt.Errorf("--follower-wait-mode must be one of \"none\", \"quorum\", \"all\", or \"majority\", got %q", followerWaitMode)
 			}
 			switch t4.AutoCompactMode(autoCompactMode) {
 			case "", t4.AutoCompactOff, t4.AutoCompactTime, t4.AutoCompactRevision:
@@ -455,7 +455,7 @@ func runCmd() *cobra.Command {
 	cmd.Flags().StringVar(&advertisePeerAddr, "advertise-peer", "", "address followers use to reach this node's peer stream (default: --peer-listen) (env: T4_ADVERTISE_PEER)")
 	cmd.Flags().IntVar(&leaderWatchIntervalSec, "leader-watch-interval-sec", 20, "how often (seconds) the leader renews its lock while it hears all followers; the lock stays valid 3x as long (min 2) (env: T4_LEADER_WATCH_INTERVAL_SEC)")
 	cmd.Flags().IntVar(&followerMaxRetries, "follower-max-retries", 5, "consecutive stream failures before a follower that never heard the leader attempts a takeover (env: T4_FOLLOWER_MAX_RETRIES)")
-	cmd.Flags().StringVar(&followerWaitMode, "follower-wait-mode", "quorum", "leader wait policy for follower ACKs before commit: none, quorum, or all (env: T4_FOLLOWER_WAIT_MODE)")
+	cmd.Flags().StringVar(&followerWaitMode, "follower-wait-mode", "quorum", "leader wait policy for follower ACKs before commit: none, quorum, all, or majority (env: T4_FOLLOWER_WAIT_MODE)")
 	cmd.Flags().DurationVar(&watchSendTimeout, "watch-send-timeout", 30*time.Second, "cancel a watch whose server-side send queue blocks for longer than this; clients receive a 'mvcc: watcher is slow' cancellation when possible (env: T4_WATCH_SEND_TIMEOUT)")
 	// peer mTLS
 	cmd.Flags().StringVar(&peerTLSCA, "peer-tls-ca", "", "CA certificate file for peer mTLS (PEM) (env: T4_PEER_TLS_CA)")

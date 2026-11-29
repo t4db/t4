@@ -52,6 +52,15 @@ const (
 	// FollowerWaitAll waits for every connected follower present when the batch
 	// starts waiting.
 	FollowerWaitAll FollowerWaitMode = "all"
+
+	// FollowerWaitMajority waits until a majority of the recorded voters (see
+	// Node.Members), the leader included, hold the batch. Learners do not
+	// count, a voter that ACKed and then disconnected does, and there is no
+	// fallback to object storage: without a majority, writes wait. It applies
+	// once the membership has at least three voters including the leader;
+	// until then the leader behaves as with FollowerWaitQuorum. The leader's
+	// setting is the one that applies, so set it on every node.
+	FollowerWaitMajority FollowerWaitMode = "majority"
 )
 
 // AutoCompactMode selects the automatic history compaction strategy.
