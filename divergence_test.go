@@ -2,7 +2,9 @@ package t4
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -443,11 +445,17 @@ func TestRestartedFollowerDropsTailOfDeposedLeader(t *testing.T) {
 func walHasKey(t *testing.T, dir, key string) bool {
 	t.Helper()
 	paths, err := wal.LocalSegments(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range paths {
 		sr, closer, err := wal.OpenSegmentFile(p)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // the follower is replacing its WAL
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
