@@ -196,7 +196,7 @@ func validateMetaKey(key string) error {
 	if key == "" {
 		return errors.New("t4: meta key must not be empty")
 	}
-	if key == metaFormatKey {
+	if key == metaFormatKey || key == membersKey {
 		return fmt.Errorf("t4: meta key %q is reserved", key)
 	}
 	return nil

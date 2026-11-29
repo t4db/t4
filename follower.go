@@ -40,6 +40,7 @@ func (n *Node) followLoop(bgCtx context.Context) {
 		cli.SetLeaderGoneCheck(func(ctx context.Context) bool { return n.lockReleased(ctx, lock) })
 		cli.SetLastTermFn(func() uint64 { return n.flog.tail.Term })
 		cli.SetVisibleFn(n.onVisible)
+		cli.SetPeerAddr(n.cfg.AdvertisePeerAddr)
 		// A follower that heard the leader may take over knownTakeoverDelay
 		// after it last did (see mayTakeOver); try then, not only once
 		// FollowerMaxRetries reconnects have failed.
@@ -315,6 +316,8 @@ func (n *Node) attemptPromotion(bgCtx context.Context, lock *election.Lock, grac
 		// not blocked while we reconcile SSTs below.
 		n.bgWg.Add(1)
 		go func() { defer n.bgWg.Done(); n.commitLoop(bgCtx) }()
+		n.bgWg.Add(1)
+		go func() { defer n.bgWg.Done(); n.membershipLoop(bgCtx) }()
 		if n.autoCompactEnabled() {
 			n.bgWg.Add(1)
 			go func() { defer n.bgWg.Done(); n.autoCompactLoop(bgCtx) }()

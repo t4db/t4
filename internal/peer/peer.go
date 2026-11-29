@@ -255,6 +255,9 @@ type FollowRequest struct {
 	// applies a batch only once it is declared committed, not on its Commit
 	// message, which precedes the ACK wait. Older leaders ignore it.
 	Visible bool `json:"visible,omitempty"`
+	// PeerAddr is the follower's own peer address, which the leader records
+	// in the cluster membership. Older followers leave it empty.
+	PeerAddr string `json:"peer_addr,omitempty"`
 }
 
 // AckMsg is sent by a follower to the leader on the bidi Follow stream to

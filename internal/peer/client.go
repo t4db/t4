@@ -88,6 +88,9 @@ type Client struct {
 	// visible receives the leader's Visible declarations (SetVisibleFn).
 	visible atomic.Pointer[func(int64) error]
 
+	// peerAddr is this follower's own peer address (SetPeerAddr).
+	peerAddr string
+
 	log peerLogger
 }
 
@@ -129,6 +132,10 @@ func (c *Client) SetLastHeard(term uint64, at time.Time) {
 // continues its own. It must describe the entry at the fromRev-1 the client
 // asks from: the follower writes a batch to its WAL before it asks for more.
 func (c *Client) SetLastTermFn(f func() uint64) { c.lastTerm.Store(&f) }
+
+// SetPeerAddr sets the follower's own peer address, sent with each
+// FollowRequest for the leader's cluster membership. Call it before Follow.
+func (c *Client) SetPeerAddr(addr string) { c.peerAddr = addr }
 
 // SetVisibleFn makes the client ask the leader for Visible declarations
 // and pass them to f: the follower then applies a batch once it is declared
@@ -358,6 +365,7 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 		NodeID:       c.nodeID,
 		Heartbeats:   true,
 		WALFormat:    wal.WALFormatVersion,
+		PeerAddr:     c.peerAddr,
 	}
 	// Terms start at 1: zero means a store too old to record its last term,
 	// which the leader cannot verify and must not take for divergence.

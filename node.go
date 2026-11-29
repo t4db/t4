@@ -1059,6 +1059,10 @@ func Open(cfg Config) (*Node, error) {
 		n.bgWg.Add(1)
 		go func() { defer n.bgWg.Done(); n.autoCompactLoop(bgCtx) }()
 	}
+	if n.loadRole() == roleLeader {
+		n.bgWg.Add(1)
+		go func() { defer n.bgWg.Done(); n.membershipLoop(bgCtx) }()
+	}
 	if n.loadRole() == roleFollower {
 		n.bgWg.Add(1)
 		go func() { defer n.bgWg.Done(); n.followLoop(bgCtx) }()

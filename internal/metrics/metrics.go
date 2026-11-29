@@ -75,6 +75,10 @@ var (
 	// S3 round trip and the cluster has lost its replication redundancy.
 	ReplicationDegraded prometheus.Gauge
 
+	// ClusterMembers is the leader's recorded cluster membership by role
+	// ("voter" or "learner"). Only the leader sets it.
+	ClusterMembers *prometheus.GaugeVec
+
 	// WALUploadsTotal counts WAL segments successfully uploaded to S3.
 	WALUploadsTotal prometheus.Counter
 
@@ -255,6 +259,11 @@ func Register(reg prometheus.Registerer) {
 			Help: "Current node role; 1 = active, 0 = inactive.",
 		}, []string{"role"})
 
+		ClusterMembers = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "t4_cluster_members",
+			Help: "Members in the cluster membership the leader records, by role (voter or learner). Set on the leader only.",
+		}, []string{"role"})
+
 		ReplicationDegraded = prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "t4_replication_degraded",
 			Help: "1 when the leader cannot meet its follower ACK target and is flushing each batch to object storage before acknowledging.",
@@ -378,6 +387,7 @@ func Register(reg prometheus.Registerer) {
 			DBSizeBytes,
 			Role,
 			ReplicationDegraded,
+			ClusterMembers,
 			WALUploadsTotal,
 			WALUploadErrors,
 			WALUploadConflicts,

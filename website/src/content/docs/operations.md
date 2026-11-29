@@ -253,6 +253,23 @@ Start a new node with a fresh `--data-dir` and the same S3 bucket. It will:
 
 No manual registration or cluster membership changes are required.
 
+### Cluster membership
+
+The leader keeps a record of the cluster's members in the replicated log, so every node holds a copy and it survives
+restarts and failover. It is maintained automatically:
+
+- A node that starts following the leader joins as a **learner**, and becomes a **voter** once it has caught up, up to
+  five voters. Further nodes stay learners.
+- A member the leader has not heard from for 5 minutes is removed, but never below three voters. A removed node that
+  comes back joins again as a learner.
+- Each change is committed before the next one starts.
+
+Node IDs (`--node-id`) should be stable across restarts, as a StatefulSet's pod names are: a node that comes back
+under a new ID joins as a new member, and its old ID is removed after the timeout.
+
+Nothing depends on the membership yet: replication and leader election work as described above. It is groundwork for
+a majority-based replication mode.
+
 ### Scaling down
 
 Close the nodes you want to remove. The remaining nodes continue without any configuration change. If the leader is
@@ -610,6 +627,7 @@ The dashboard contains eight sections:
 | `t4_db_size_bytes`               | gauge     | —         | On-disk size of the local Pebble database                                                             |
 | `t4_role`                        | gauge     | `role`    | 1 for the active role (`leader`/`follower`/`single`)                                                  |
 | `t4_replication_degraded`        | gauge     | —         | 1 while the leader flushes each batch to S3 for lack of follower ACKs                                 |
+| `t4_cluster_members`             | gauge     | `role`    | Members of the recorded cluster membership by role (`voter`/`learner`); leader only                   |
 | `t4_wal_uploads_total`           | counter   | —         | WAL segments successfully uploaded                                                                    |
 | `t4_wal_upload_errors_total`     | counter   | —         | Failed WAL segment uploads                                                                            |
 | `t4_wal_upload_conflicts_total`  | counter   | —         | WAL segment uploads skipped because the object already existed                                        |

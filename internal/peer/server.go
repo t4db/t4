@@ -63,6 +63,16 @@ type member struct {
 	baseSeq    int64     // the follower had every entry up to this when its stream opened
 	lastAck    int64     // highest sequence ACKed, kept after the stream ends
 	visible    bool      // the current stream receives Visible messages
+	addr       string    // the peer address the follower last reported
+}
+
+// MemberInfo is a snapshot of what the leader knows about one follower.
+type MemberInfo struct {
+	ID         string
+	Addr       string
+	Connected  bool
+	DepartedAt time.Time // when the last stream ended; zero while connected
+	LastAck    int64     // highest sequence the follower ACKed
 }
 
 type WaitMode string
@@ -173,6 +183,18 @@ func (s *Server) ConnectedFollowers() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.followers)
+}
+
+// Members returns every follower that has streamed from this leader.
+func (s *Server) Members() []MemberInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]MemberInfo, 0, len(s.members))
+	for id, m := range s.members {
+		out = append(out, MemberInfo{ID: id, Addr: m.addr, Connected: m.connected, DepartedAt: m.departedAt,
+			LastAck: max(m.lastAck, s.followerAckRevs[id])})
+	}
+	return out
 }
 
 // SetStartRev records the first sequence this leader owns — callers pass
@@ -568,7 +590,7 @@ func (s *Server) Follow(req *FollowRequest, stream WalStream_FollowServer) error
 		m = &member{}
 		s.members[req.NodeID] = m
 	}
-	*m = member{connected: true, heartbeats: req.Heartbeats, baseSeq: req.FromRevision - 1, lastAck: m.lastAck, visible: req.Visible}
+	*m = member{connected: true, heartbeats: req.Heartbeats, baseSeq: req.FromRevision - 1, lastAck: m.lastAck, visible: req.Visible, addr: req.PeerAddr}
 	term, visible := s.term, s.visibleSeq
 	var maxSent int64
 	if len(snapshot) > 0 {
