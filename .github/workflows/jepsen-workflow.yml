@@ -33,6 +33,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Clojars sometimes stalls for the job's whole 45 minutes before the
+      # test starts; with the deps cached, only a project.clj change fetches.
+      - name: Cache Jepsen deps
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/.m2-jepsen
+          key: jepsen-m2-${{ hashFiles('jepsen/project.clj') }}
+
       - name: Generate SSH keys
         run: make -C jepsen keys
 
@@ -53,7 +61,10 @@ jobs:
           STORE: ${{ inputs.store }}
 
       - name: "Run Jepsen (${{ inputs.store }}: ${{ matrix.workload }} / ${{ matrix.nemesis }}, 60 s)"
+        env:
+          JEPSEN_M2: ${{ github.workspace }}/.m2-jepsen
         run: |
+          mkdir -p "$JEPSEN_M2"
           docker compose -f jepsen/docker-compose.yml run --rm \
             -e T4_JEPSEN_STORE=${{ inputs.store }} control \
             lein run -- test \

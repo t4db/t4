@@ -26,6 +26,8 @@ services:
     volumes:
       - ./:/jepsen              # mount jepsen project files (hot-reload)
       - lein-cache:/root/.lein  # cache downloaded deps between runs
+      # Maven deps; CI points JEPSEN_M2 at a host dir it caches across runs.
+      - ${JEPSEN_M2:-m2-cache}:/root/.m2
     working_dir: /jepsen
     depends_on: [n1, n2, n3, n4, n5]
     stdin_open: true
@@ -107,3 +109,4 @@ networks:
 volumes:
   s3-data:
   lein-cache:
+  m2-cache:
