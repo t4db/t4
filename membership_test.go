@@ -18,14 +18,16 @@ func TestClusterMembership(t *testing.T) {
 	t.Cleanup(func() { membershipTick, memberTimeout = oldTick, oldTimeout })
 
 	store := object.NewMem()
+	// Dirs first: cleanups run last-in first-out, and Windows cannot remove
+	// a dir whose files the nodes still hold open.
 	dirs := make([]string, 4)
 	addrs := make([]string, 4)
+	for i := range dirs {
+		dirs[i], addrs[i] = t.TempDir(), freeAddrLocal(t)
+	}
 	nodes := make([]*Node, 4)
 	open := func(i int) {
 		t.Helper()
-		if dirs[i] == "" {
-			dirs[i], addrs[i] = t.TempDir(), freeAddrLocal(t)
-		}
 		n, err := Open(Config{
 			DataDir:            dirs[i],
 			ObjectStore:        store,
