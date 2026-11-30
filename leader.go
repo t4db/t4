@@ -580,13 +580,13 @@ func v1ForwardSupported(req *peer.ForwardRequest) error {
 // It drains writeC, writes all entries to WAL with a single fsync, applies
 // them to Pebble as a batch, and signals each caller's done channel.
 func (n *Node) commitLoop(ctx context.Context) {
-	// fatalExit is set when commitLoop returns because of a WAL or Pebble
+	// fatalErr is set when commitLoop returns because of a WAL or Pebble
 	// error, as opposed to a clean ctx.Done shutdown. In the fatal case the
-	// leader must step down so it does not hold the cluster lock as a
-	// zombie: dead writer, live lock holder. Without stepdown a follower
+	// node must stop (#452), and a leader must step down so it does not hold
+	// the cluster lock as a zombie: dead writer, live lock holder. Without stepdown a follower
 	// cannot win TakeOver (the watchLoop keeps LastSeenNano fresh) and the
 	// cluster stalls until an operator restarts the dead node.
-	var fatalExit bool
+	var fatalErr error
 
 	// Tracks the last durability mode pushed to the WAL so the toggle only
 	// fires on transitions rather than on every batch.
@@ -621,8 +621,8 @@ func (n *Node) commitLoop(ctx context.Context) {
 			case req := <-n.writeC:
 				n.finish(req, ErrClosed)
 			default:
-				if fatalExit {
-					n.stepDownOnFatalCommitError()
+				if fatalErr != nil {
+					n.stopOnFatalCommitError(fatalErr)
 				}
 				return
 			}
@@ -802,7 +802,9 @@ func (n *Node) commitLoop(ctx context.Context) {
 		clear(entries)
 		clear(dbEntries)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			// Checked on ctx, not err: an error that only wraps a deadline,
+			// such as a stalled disk or upload, is a fault (#452).
+			if ctx.Err() != nil {
 				// The node is stopping (ctx is the commit loop's own): not a
 				// fault of the WAL. Stop here rather than drop later batches,
 				// which would leave their revisions unused; a batch already in
@@ -811,8 +813,8 @@ func (n *Node) commitLoop(ctx context.Context) {
 			}
 			// A WAL or Pebble error leaves the segment in an unknown state.
 			// Stop accepting writes immediately; the defer fences the node
-			// and triggers leader stepdown so followers can take over.
-			fatalExit = true
+			// and stops it so followers, or the orchestrator, take over.
+			fatalErr = err
 			return
 		}
 	}
@@ -853,10 +855,12 @@ func boolToFloat(b bool) float64 {
 	return 0
 }
 
-// stepDownOnFatalCommitError releases leadership after the commit loop has
-// exited due to a fatal WAL/Pebble error. Without this, the node remains the
-// cluster's elected leader (watchLoop keeps LastSeenNano fresh, peer server
-// keeps the port bound) even though it can no longer accept writes —
+// stopOnFatalCommitError stops the node after the commit loop has exited due
+// to a fatal WAL/Pebble error, whatever its role: a node that can no longer
+// write must not look healthy (#452), and stopping it makes t4 run exit and
+// /healthz fail. For a leader it also releases leadership. Without this, it
+// remains the cluster's elected leader (watchLoop keeps LastSeenNano fresh,
+// peer server keeps the port bound) even though it can no longer accept writes —
 // followers cannot win TakeOver and the cluster stalls. Stepping down here
 // stops the lock-refresh polling and tears down the peer server so followers
 // notice the failure and proceed to election via the standard liveness-TTL
@@ -864,12 +868,9 @@ func boolToFloat(b bool) float64 {
 //
 // Idempotent with respect to Node.Close: cancelBg is a sync.Once-style
 // context cancel, and grpcSrv.Stop is documented as idempotent.
-func (n *Node) stepDownOnFatalCommitError() {
-	if n.loadRole() != roleLeader {
-		return
-	}
-	n.log.Warnf("t4: commit loop exited with fatal error — stepping down so followers can take over")
-	n.stop(errors.New("t4: stepped down as leader: commit loop failed"))
+func (n *Node) stopOnFatalCommitError(err error) {
+	n.log.Errorf("t4: commit loop failed, stopping the node: %v", err)
+	n.stop(fmt.Errorf("t4: commit loop failed: %w", err))
 	n.mu.Lock()
 	grpcSrv := n.peerGRPC
 	n.mu.Unlock()

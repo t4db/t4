@@ -187,6 +187,17 @@ func TestCommitLoopWALErrorFences(t *testing.T) {
 	if _, err := n.Put(ctx, "/fault/k", []byte("v3"), 0); err == nil {
 		t.Fatal("node accepted write after commit error: want self-fence")
 	}
+
+	// A single node must also stop, so /healthz fails and t4 run exits
+	// rather than serving "node is closed" forever (#452).
+	select {
+	case <-n.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("single node did not stop after commit error")
+	}
+	if !errors.Is(n.Err(), errInjected) {
+		t.Fatalf("Err() = %v, want it to wrap errInjected", n.Err())
+	}
 }
 
 // TestCommitLoopDeathUnblocksWrites verifies that if the commitLoop is stuck
@@ -544,7 +555,7 @@ func TestFollowerTakesOverAfterLeaderFatalWALError(t *testing.T) {
 
 	// Drive the leader's commit loop into a fatal-exit path. After this Put
 	// returns, the commit loop will have called return; the defer fences
-	// the node and triggers stepDownOnFatalCommitError.
+	// the node and triggers stopOnFatalCommitError.
 	fw := newFakeWAL(leader)
 	fw.setFailNow(true)
 	if _, err := leader.Put(ctx, "/ghost", []byte("should-not-commit"), 0); err == nil {
