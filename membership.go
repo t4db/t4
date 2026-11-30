@@ -233,7 +233,15 @@ func ownTermFirst(cur, next Membership, why string, majority bool, lastTerm, ter
 // that is still forming keeps the quorum behaviour and its object storage
 // fallback.
 func (n *Node) majorityVoters() []string {
-	if n.cfg.FollowerWaitMode != FollowerWaitMajority || n.peerSrv == nil {
+	if n.peerSrv == nil {
+		return nil
+	}
+	return n.recordedVoters()
+}
+
+// recordedVoters is majorityVoters for a node that may not lead yet.
+func (n *Node) recordedVoters() []string {
+	if n.cfg.FollowerWaitMode != FollowerWaitMajority {
 		return nil
 	}
 	m, err := n.Members()

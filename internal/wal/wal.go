@@ -88,7 +88,19 @@ type WAL struct {
 	// with the previous leader's segments under the same key, and such a
 	// conflict must not block writes.
 	leftover map[string]string
+
+	// gate, if set, holds a segment back from upload until it returns at
+	// least the segment's last sequence (WithUploadGate). segLast records
+	// each sealed segment's last sequence by object key, under pendingMu.
+	gate    func() int64
+	segLast map[string]int64
 }
+
+// errNotCommitted stops an upload pass at a segment the gate holds back.
+var errNotCommitted = errors.New("wal: segment holds entries not yet committed")
+
+// gateRetry is how often a pass held back by the gate is retried.
+var gateRetry = 200 * time.Millisecond
 
 // ErrSegmentConflict is returned by an Uploader when the segment's object key
 // is already taken by an object that does not contain all of the segment's
@@ -117,6 +129,7 @@ func New(opts ...Option) *WAL {
 		uploadWake: make(chan struct{}, 1),
 		pending:    make(map[string]string),
 		leftover:   make(map[string]string),
+		segLast:    make(map[string]int64),
 	}
 	for _, o := range opts {
 		o(w)
@@ -331,6 +344,48 @@ func (w *WAL) SetSyncUpload(on bool) {
 // effect when no uploader is configured.
 func WithSyncUpload() Option {
 	return func(w *WAL) { w.syncUpload = true }
+}
+
+// WithUploadGate uploads a sealed segment only once gate returns at least its
+// last sequence, so that object storage holds only entries gate vouches for:
+// a leader in majority mode passes the highest committed sequence. A segment
+// still held back at Close stays local.
+func WithUploadGate(gate func() int64) Option {
+	return func(w *WAL) { w.gate = gate }
+}
+
+// sealed records the last sequence of the segment just sealed under objKey.
+// Must be called with w.mu held, before the segment is queued.
+func (w *WAL) sealed(objKey string) {
+	w.pendingMu.Lock()
+	w.segLast[objKey] = w.lastSeq
+	w.pendingMu.Unlock()
+}
+
+// committed reports whether the gate lets the segment at path upload. A
+// segment sealed by an earlier run is read for its last sequence.
+func (w *WAL) committed(objKey, path string) bool {
+	if w.gate == nil {
+		return true
+	}
+	w.pendingMu.Lock()
+	last, ok := w.segLast[objKey]
+	w.pendingMu.Unlock()
+	if !ok {
+		sr, done, err := OpenSegmentFile(path)
+		if err != nil {
+			return true // the uploader reports the missing or broken file
+		}
+		entries, _ := sr.ReadAll()
+		done()
+		if len(entries) > 0 {
+			last = entries[len(entries)-1].Sequence()
+		}
+		w.pendingMu.Lock()
+		w.segLast[objKey] = last
+		w.pendingMu.Unlock()
+	}
+	return w.gate() >= last
 }
 
 // WithLogger sets the logger used by the WAL. When not provided the WAL
@@ -601,6 +656,7 @@ func (w *WAL) doneUpload(objKey string) {
 	w.pendingMu.Lock()
 	delete(w.pending, objKey)
 	delete(w.leftover, objKey)
+	delete(w.segLast, objKey)
 	w.pendingMu.Unlock()
 }
 
@@ -610,6 +666,9 @@ func (w *WAL) doneUpload(objKey string) {
 // entries missing from object storage, and is skipped from then on; for a
 // leftover the published object is authoritative, so it is dropped.
 func (w *WAL) uploadOne(ctx context.Context, u queuedUpload, conflicted map[string]bool) error {
+	if !w.committed(u.key, u.path) {
+		return errNotCommitted
+	}
 	err := w.uploader(ctx, u.path, u.key)
 	switch {
 	case err == nil, errors.Is(err, os.ErrNotExist):
@@ -674,6 +733,7 @@ func (w *WAL) rotateLocked() {
 		return
 	}
 	if w.uploader != nil {
+		w.sealed(ObjectKey(seg.Term(), seg.FirstRev()))
 		w.queueUpload(ObjectKey(seg.Term(), seg.FirstRev()), seg.Path())
 	}
 	w.log.Debugf("wal: sealed segment %q (%d entries, %d bytes)", seg.Path(), seg.EntryCount(), seg.Size())
@@ -698,6 +758,7 @@ func (w *WAL) rotationLoop(ctx context.Context) {
 				old := w.active
 				w.active = nil
 				if w.uploader != nil {
+					w.sealed(ObjectKey(old.Term(), old.FirstRev()))
 					w.queueUpload(ObjectKey(old.Term(), old.FirstRev()), old.Path())
 				}
 			}
@@ -740,6 +801,10 @@ func (w *WAL) uploadLoop(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
+			if errors.Is(err, errNotCommitted) {
+				retryC = time.After(gateRetry)
+				continue
+			}
 			backoff = min(max(2*backoff, uploadRetryMin), uploadRetryMax)
 			w.log.Errorf("wal: upload %v; retrying in %v", err, backoff)
 			retryC = time.After(backoff)
@@ -775,6 +840,7 @@ func (w *WAL) Close() error {
 	}
 	w.closed = true
 	var finalSeg *SegmentWriter
+	finalLast := w.lastSeq
 	if w.active != nil {
 		if w.active.EntryCount() > 0 {
 			if err := w.active.Seal(); err != nil {
@@ -816,9 +882,18 @@ func (w *WAL) Close() error {
 	conflicted := make(map[string]bool)
 	for _, u := range w.uploadQueue() {
 		if err := w.uploadOne(uploadCtx, u, conflicted); err != nil {
+			if errors.Is(err, errNotCommitted) {
+				// Uncommitted: it stays local, for whichever node leads next.
+				w.log.Warnf("wal: close: %q not uploaded: %v", u.path, err)
+				return nil
+			}
 			w.log.Errorf("wal: close upload %v", err)
 			return err
 		}
+	}
+	if finalSeg != nil && w.gate != nil && w.gate() < finalLast {
+		w.log.Warnf("wal: close: %q not uploaded: %v", finalSeg.Path(), errNotCommitted)
+		return nil
 	}
 	if finalSeg != nil {
 		objKey := ObjectKey(finalSeg.Term(), finalSeg.FirstRev())

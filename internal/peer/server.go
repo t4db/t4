@@ -208,6 +208,13 @@ func (s *Server) SetStartRev(rev int64, prevTerm uint64) {
 	s.mu.Unlock()
 }
 
+// VisibleSeq returns the highest sequence declared committed.
+func (s *Server) VisibleSeq() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.visibleSeq
+}
+
 // BroadcastVisible declares every entry up to seq committed: acknowledged as
 // the leader's policy requires and covered by the election fence. Followers
 // that asked for it apply up to seq only then (#442).
@@ -241,6 +248,16 @@ func (s *Server) BroadcastVisible(seq int64) {
 // this leader's means this leader was deposed: it must not make the follower
 // discard anything. A prevTerm of zero (a store too old to record it) is not
 // checked. Called with s.mu held.
+// termAt is the term of this leader's entry at seq >= startRev: its own term,
+// or, for the tail a leader in majority mode inherited and serves from the
+// buffer, that entry's. Must be called with s.mu held.
+func (s *Server) termAt(seq int64) uint64 {
+	if t, ok := s.buf.termAt(seq); ok {
+		return t
+	}
+	return s.term
+}
+
 func (s *Server) checkContinuesLog(req *FollowRequest) error {
 	p := req.FromRevision - 1
 	switch {
@@ -255,7 +272,7 @@ func (s *Server) checkContinuesLog(req *FollowRequest) error {
 	case req.LastTerm > s.term:
 		s.log.Warnf("peer: follower %q has term %d, newer than this leader's %d — leader is stale", req.NodeID, req.LastTerm, s.term)
 		return errLeaderStale
-	case p >= s.startRev && req.LastTerm != s.term,
+	case p >= s.startRev && req.LastTerm != s.termAt(p),
 		p == s.startRev-1 && s.prevTerm != 0 && req.LastTerm != s.prevTerm:
 		s.log.Warnf("peer: follower %q diverged: entry %d has term %d, not this leader's log (start=%d prevTerm=%d term=%d)",
 			req.NodeID, p, req.LastTerm, s.startRev, s.prevTerm, s.term)
@@ -917,6 +934,18 @@ func (b *entryBuffer) push(e *wal.Entry) {
 		b.entries[0] = nil
 		b.entries = b.entries[1:]
 	}
+}
+
+// termAt returns the term of the buffered entry at seq.
+func (b *entryBuffer) termAt(seq int64) (uint64, bool) {
+	if len(b.entries) == 0 {
+		return 0, false
+	}
+	i := seq - b.entries[0].Sequence()
+	if i < 0 || i >= int64(len(b.entries)) || b.entries[i].Sequence() != seq {
+		return 0, false
+	}
+	return b.entries[i].Term, true
 }
 
 func (b *entryBuffer) since(fromRev int64) ([]*wal.Entry, bool) {

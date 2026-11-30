@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -41,19 +43,27 @@ func (n *Node) becomeLeader(bgCtx context.Context, lock *election.Lock, rec *ele
 	}
 
 	walDir := filepath.Join(n.cfg.DataDir, "wal")
-	if err := n.recoverLocalWALBeforeLeadership(walDir); err != nil {
-		return err
-	}
-
-	// Upload any local WAL segments that were not yet in S3 before taking on
-	// writes. This covers the same-node re-election case where the previous WAL
-	// had no uploader (follower WAL) or crashed before the upload completed.
-	// After this point, new leader writes are uploaded async (SegmentMaxAge).
-	upCtx, upCancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	uploadErr := uploadLocalWALSegments(upCtx, walDir, n.cfg.ObjectStore, n.log)
-	upCancel()
-	if uploadErr != nil {
-		return fmt.Errorf("t4: upload committed local WAL before leadership: %w", uploadErr)
+	// In majority mode a new leader commits the tail it inherited before
+	// exposing or uploading it (commitInheritedTail).
+	voters := n.recordedVoters()
+	if voters != nil {
+		if err := n.keepInheritedTail(walDir); err != nil {
+			return err
+		}
+	} else {
+		if err := n.recoverLocalWALBeforeLeadership(walDir); err != nil {
+			return err
+		}
+		// Upload any local WAL segments that were not yet in S3 before taking on
+		// writes. This covers the same-node re-election case where the previous WAL
+		// had no uploader (follower WAL) or crashed before the upload completed.
+		// After this point, new leader writes are uploaded async (SegmentMaxAge).
+		upCtx, upCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		uploadErr := uploadLocalWALSegments(upCtx, walDir, n.cfg.ObjectStore, n.log)
+		upCancel()
+		if uploadErr != nil {
+			return fmt.Errorf("t4: upload committed local WAL before leadership: %w", uploadErr)
+		}
 	}
 
 	// Replay any remote WAL entries not yet in our Pebble. A follower that wins
@@ -78,25 +88,41 @@ func (n *Node) becomeLeader(bgCtx context.Context, lock *election.Lock, rec *ele
 		}
 		reCancel()
 	}
+	if voters != nil {
+		if err := n.settleInheritedTail(); err != nil {
+			return err
+		}
+	}
+	inherited := n.flog.pending // nil outside majority mode
+	nextSeq := n.db.Load().LastSequence()
+	if len(inherited) > 0 {
+		nextSeq = inherited[len(inherited)-1].Sequence()
+	}
 
+	peerSrv := peer.NewServer(n.cfg.PeerBufferSize, n.cfg.PeerBufferBytes, n.log)
+	peerSrv.SetTerm(rec.Term)
 	// With quorum commit, every committed entry exists on at least two nodes'
 	// WALs before the caller sees success. S3 is disaster-recovery only (both
 	// nodes fail simultaneously), so uploads can be async — driven by
-	// SegmentMaxAge — without affecting write durability.
+	// SegmentMaxAge — without affecting write durability. In majority mode
+	// they wait until committed, so that object storage, which nodes replay
+	// without asking a leader, holds nothing else.
 	w2 := wal.New(
 		wal.WithUploader(makeUploader(n.cfg.ObjectStore, n.log)),
 		wal.WithSegmentMaxSize(n.cfg.SegmentMaxSize),
 		wal.WithSegmentMaxAge(n.cfg.SegmentMaxAge),
 		wal.WithLogger(n.log),
+		wal.WithUploadGate(func() int64 {
+			if n.recordedVoters() == nil {
+				return math.MaxInt64
+			}
+			return peerSrv.VisibleSeq()
+		}),
 	)
-	nextSeq := n.db.Load().LastSequence()
 	if err := w2.Open(walDir, rec.Term, nextSeq+1); err != nil {
 		return fmt.Errorf("t4: open WAL as leader: %w", err)
 	}
 	w2.Start(bgCtx)
-
-	peerSrv := peer.NewServer(n.cfg.PeerBufferSize, n.cfg.PeerBufferBytes, n.log)
-	peerSrv.SetTerm(rec.Term)
 	peerSrv.SetUploadedSource(w2.UploadedThrough)
 	// A database with the meta keyspace, or one Open is about to create with
 	// it (see initMetaAtGenesis), has WAL entries that followers below format
@@ -118,6 +144,27 @@ func (n *Node) becomeLeader(bgCtx context.Context, lock *election.Lock, rec *ele
 	}
 	grpcSrv := grpc.NewServer(serverOpts...)
 	peer.RegisterWalStreamServer(grpcSrv, peerSrv)
+	serve := func() {
+		go func() {
+			if err := grpcSrv.Serve(lis); err != nil {
+				n.log.Warnf("t4: peer server: %v", err)
+			}
+		}()
+	}
+	termStart := nextSeq
+	if len(inherited) > 0 {
+		// Followers fetch the inherited tail from the ring buffer, so the
+		// server starts at it, and serves before this node leads.
+		termStart = inherited[0].Sequence() - 1
+		peerSrv.SetStartRev(termStart+1, n.db.Load().LastPosition().Term)
+		if err := n.commitInheritedTail(bgCtx, w2, peerSrv, serve, voters, rec.Term); err != nil {
+			grpcSrv.Stop()
+			_ = lis.Close() // not served yet if the tail never reached the buffer
+			_ = w2.Close()
+			return err
+		}
+		nextSeq = n.db.Load().LastSequence()
+	}
 
 	if renewed := releaseHold(); renewed.After(lockWriteStart) {
 		lockWriteStart = renewed
@@ -133,7 +180,7 @@ func (n *Node) becomeLeader(bgCtx context.Context, lock *election.Lock, rec *ele
 	n.leaderCli.Store(nil) // leader does not forward writes
 	n.extendLease(lockWriteStart, false)
 	n.leasePeers.Store(peerSrv)
-	n.termStartSeq.Store(nextSeq)
+	n.termStartSeq.Store(termStart)
 	n.fenceSeq.Store(-1)
 	// Followers have nothing from this term yet; what they hold from earlier
 	// ones this node has applied.
@@ -163,14 +210,11 @@ func (n *Node) becomeLeader(bgCtx context.Context, lock *election.Lock, rec *ele
 	// post-compact checkpoint LastSequence > CurrentRevision, so seeding
 	// startRev from CurrentRevision would let stale followers connect from a
 	// sequence that exists only in Pebble/S3 — not the ring buffer.
-	last := n.db.Load().LastPosition()
-	peerSrv.SetStartRev(last.Seq+1, last.Term)
-
-	go func() {
-		if err := grpcSrv.Serve(lis); err != nil {
-			n.log.Warnf("t4: peer server: %v", err)
-		}
-	}()
+	if len(inherited) == 0 {
+		last := n.db.Load().LastPosition()
+		peerSrv.SetStartRev(last.Seq+1, last.Term)
+		serve()
+	}
 
 	n.updateMetrics()
 	metrics.ElectionsTotal.WithLabelValues("won").Inc()
@@ -225,6 +269,88 @@ func (n *Node) holdLock(lock *election.Lock, rec *election.LockRecord) (release 
 		<-done
 		return last
 	}
+}
+
+// keepInheritedTail is recoverLocalWALBeforeLeadership for majority mode: it
+// closes the follower WAL but leaves the tail this node holds beyond what it
+// applied pending. That tail may not be committed: under Raft's rules a new
+// leader commits it only with an entry of its own term (commitInheritedTail),
+// and exposing or uploading it before then could show a write that a later
+// leader, elected without it, never has.
+func (n *Node) keepInheritedTail(walDir string) error {
+	if err := n.wal.Close(); err != nil {
+		return fmt.Errorf("t4: close follower WAL before leadership: %w", err)
+	}
+	maxSeq, err := wal.MaxSequence(walDir)
+	if err != nil {
+		return fmt.Errorf("t4: scan local WAL sequence before leadership: %w", err)
+	}
+	tail := n.db.Load().LastSequence()
+	if p := n.flog.pending; len(p) > 0 {
+		tail = max(tail, p[len(p)-1].Sequence())
+	}
+	if maxSeq > tail {
+		return fmt.Errorf("t4: refusing leadership: local WAL sequence %d is ahead of what this node applied or holds pending (%d)", maxSeq, tail)
+	}
+	return nil
+}
+
+// settleInheritedTail drops the pending entries that catching up from
+// object storage applied, which holds only committed entries in majority
+// mode. It refuses leadership if object storage disagrees with the tail.
+func (n *Node) settleInheritedTail() error {
+	last := n.db.Load().LastPosition()
+	p := n.flog.pending
+	if len(p) == 0 || p[0].Sequence() > last.Seq {
+		return nil
+	}
+	for _, e := range p {
+		if e.Sequence() == last.Seq && e.Term == last.Term {
+			n.flog.pending = dropApplied(p, last.Seq)
+			return nil
+		}
+	}
+	return fmt.Errorf("t4: refusing leadership: object storage holds committed entries through seq %d that this node's WAL tail does not continue", last.Seq)
+}
+
+// commitInheritedTail commits the tail this node inherited, by appending an
+// entry of its own term (the membership record, unchanged) and waiting until
+// a majority of voters hold it, then applies and declares it all. Followers
+// fetch the tail from srv, which it starts serving once the tail is buffered:
+// the server checks a follower's log against it. Without a majority it waits,
+// as writes do.
+func (n *Node) commitInheritedTail(ctx context.Context, w *wal.WAL, srv *peer.Server, serve func(), voters []string, term uint64) error {
+	tail := n.flog.pending
+	db := n.db.Load()
+	rev := db.CurrentRevision()
+	for _, e := range tail {
+		rev = max(rev, e.Revision)
+	}
+	record, ok, err := db.MetaGet(membersKey)
+	if err != nil || !ok {
+		return fmt.Errorf("t4: read cluster membership for the first entry of term %d: %v", term, err)
+	}
+	// Like any meta entry, it carries the last revision without consuming one.
+	own := wal.Entry{ID: tail[len(tail)-1].Sequence() + 1, Revision: rev, Term: term, Op: wal.OpMetaPut, Key: membersKey, Value: record}
+	if err := w.AppendBatch(ctx, []*wal.Entry{&own}); err != nil {
+		return fmt.Errorf("t4: append the first entry of term %d: %w", term, err)
+	}
+	entries := append(slices.Clone(tail), own)
+	for i := range entries {
+		srv.Broadcast(&entries[i])
+	}
+	srv.BroadcastCommit(entries[0].Sequence(), own.ID)
+	serve()
+	n.log.Infof("t4: committing the inherited log (seq %d-%d) with the first entry of term %d", entries[0].Sequence(), own.ID-1, term)
+	if err := srv.WaitForVoters(ctx, own.ID, voters, len(voters)/2); err != nil {
+		return fmt.Errorf("t4: commit the inherited log: %w", err)
+	}
+	if err := db.Apply(entries); err != nil {
+		return fmt.Errorf("t4: apply the inherited log: %w", err)
+	}
+	srv.BroadcastVisible(own.ID)
+	n.flog.pending = nil
+	return nil
 }
 
 // recoverLocalWALBeforeLeadership closes the follower WAL, applies every
