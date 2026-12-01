@@ -194,14 +194,15 @@ func (n *Node) attemptPromotion(bgCtx context.Context, lock *election.Lock, grac
 	// this node last heard it. TakeOver re-applies them to the record it
 	// replaces; checking here first avoids a pointless catch-up.
 	var heardTerm uint64
-	var heardAt time.Time
+	var heardAt, promised time.Time
 	if cli := n.leaderCli.Load(); cli != nil {
 		heardTerm, heardAt = cli.LastHeard()
+		promised = cli.Promised()
 	}
 	var allow func(*election.LockRecord) bool
 	if !graceful {
 		allow = func(rec *election.LockRecord) bool {
-			return mayTakeOver(rec, heardTerm, heardAt, time.Now())
+			return mayTakeOver(rec, heardTerm, heardAt, promised, time.Now())
 		}
 	}
 	existing, err := lock.Read(ctx)
@@ -222,6 +223,7 @@ func (n *Node) attemptPromotion(bgCtx context.Context, lock *election.Lock, grac
 			// failover would wait out its full ValidUntil.
 			if existing.Term == heardTerm {
 				cli.SetLastHeard(heardTerm, heardAt)
+				cli.SetPromised(promised)
 			}
 			return cli, false
 		}

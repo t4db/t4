@@ -63,6 +63,9 @@ type member struct {
 	baseSeq    int64     // the follower had every entry up to this when its stream opened
 	lastAck    int64     // highest sequence ACKed, kept after the stream ends
 	visible    bool      // the current stream receives Visible messages
+	// promised is when this leader sent the latest heartbeat the follower
+	// promised on (see PromiseTTL); zero if none on the current stream.
+	promised time.Time
 }
 
 type WaitMode string
@@ -141,6 +144,10 @@ type Server struct {
 	// members tracks every follower that has streamed from this leader.
 	members map[string]*member
 
+	// epoch is what heartbeat Sent stamps count from: a monotonic clock
+	// reading, so stamps never compare with another node's clock.
+	epoch time.Time
+
 	// lastVersionWarnNano throttles the forward wire version warning: a
 	// legacy follower sends one forward per write, and the warning says the
 	// same thing every time.
@@ -163,6 +170,7 @@ func NewServer(cap, maxBytes int, log peerLogger) *Server {
 		shutdownC:        make(chan struct{}),
 		DisconnectC:      make(chan struct{}, 1),
 		members:          make(map[string]*member),
+		epoch:            time.Now(),
 		log:              log,
 	}
 }
@@ -246,14 +254,32 @@ func (s *Server) checkContinuesLog(req *FollowRequest) error {
 // SetUploadedSource sets what heartbeats report as UploadedSeq.
 func (s *Server) SetUploadedSource(f func() (int64, bool)) { s.uploaded.Store(&f) }
 
-func (s *Server) heartbeat(term uint64) *WalEntryMsg {
+// heartbeat builds a heartbeat; stamped ones carry Sent, which counts from
+// epoch and starts at 1, as zero means unstamped.
+func (s *Server) heartbeat(term uint64, stamped bool) *WalEntryMsg {
 	m := &WalEntryMsg{Heartbeat: true, Term: term}
+	if stamped {
+		m.Sent = int64(time.Since(s.epoch)) + 1
+	}
 	if f := s.uploaded.Load(); f != nil {
 		if seq, ok := (*f)(); ok {
 			m.UploadedSeq = seq
 		}
 	}
 	return m
+}
+
+// Promised returns when this leader sent the latest heartbeat that follower
+// id promised on, or the zero time if it has not promised on its current
+// stream. The promise holds until PromiseTTL after that: the follower counts
+// from when it received the heartbeat, which is later.
+func (s *Server) Promised(id string) time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if m := s.members[id]; m != nil {
+		return m.promised
+	}
+	return time.Time{}
 }
 
 // SetTerm records the leader's term, which heartbeats carry.
@@ -640,6 +666,12 @@ func (s *Server) Follow(req *FollowRequest, stream WalStream_FollowServer) error
 				return
 			}
 			m.lastHeard = now
+			// A stamp from the future is not one this leader sent.
+			if p := ack.Promise; req.Promises && p > 0 && p <= int64(now.Sub(s.epoch))+1 {
+				if at := s.epoch.Add(time.Duration(p - 1)); at.After(m.promised) {
+					m.promised = at
+				}
+			}
 			if ack.Revision > s.followerAckRevs[req.NodeID] {
 				s.followerAckRevs[req.NodeID] = ack.Revision
 			}
@@ -666,7 +698,7 @@ func (s *Server) Follow(req *FollowRequest, stream WalStream_FollowServer) error
 		}
 	}
 	if req.Heartbeats {
-		if err := stream.Send(s.heartbeat(term)); err != nil {
+		if err := stream.Send(s.heartbeat(term, req.Promises)); err != nil {
 			return err
 		}
 	}
@@ -726,7 +758,7 @@ func (s *Server) Follow(req *FollowRequest, stream WalStream_FollowServer) error
 				s.log.Warnf("peer: no heartbeat from follower %q for %v — closing its stream", req.NodeID, silent.Round(time.Millisecond))
 				return errFollowerSilent
 			}
-			if err := stream.Send(s.heartbeat(term)); err != nil {
+			if err := stream.Send(s.heartbeat(term, req.Promises)); err != nil {
 				return err
 			}
 		case <-s.shutdownC:

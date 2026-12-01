@@ -170,22 +170,27 @@ func TestMayTakeOver(t *testing.T) {
 		rec       *election.LockRecord
 		heardTerm uint64
 		heardAt   time.Time
+		promised  time.Time
 		want      bool
 	}{
-		{"released", &election.LockRecord{Term: 3}, 0, time.Time{}, true},
-		{"unknown, slow lock still valid", record(3, 30*time.Second, 60*time.Second), 0, time.Time{}, false},
-		{"unknown, slow lock expired", record(3, 61*time.Second, 60*time.Second), 0, time.Time{}, true},
-		{"unknown, fast lock renewed 5 s ago", record(3, 5*time.Second, fastTTL), 0, time.Time{}, false},
-		{"known, heard just now", record(3, 30*time.Second, 60*time.Second), 3, ago(time.Second), false},
-		{"known, silent for 8 s, lock renewed 30 s ago", record(3, 30*time.Second, 60*time.Second), 3, ago(8 * time.Second), true},
-		{"known, silent for 8 s, lock renewed 1 s ago", record(3, time.Second, fastTTL), 3, ago(8 * time.Second), false},
-		{"heard an older term: unknown", record(4, 30*time.Second, 60*time.Second), 3, ago(8 * time.Second), false},
-		{"heard too long ago: unknown", record(3, 30*time.Second, 60*time.Second), 3, ago(followerKnownWindow + time.Second), false},
-		{"record of an earlier release, fresh", &election.LockRecord{Term: 3, LastSeenNano: ago(time.Second).UnixNano()}, 0, time.Time{}, false},
-		{"record of an earlier release, stale", &election.LockRecord{Term: 3, LastSeenNano: ago(7 * time.Second).UnixNano()}, 0, time.Time{}, true},
+		{"released", &election.LockRecord{Term: 3}, 0, time.Time{}, time.Time{}, true},
+		{"unknown, slow lock still valid", record(3, 30*time.Second, 60*time.Second), 0, time.Time{}, time.Time{}, false},
+		{"unknown, slow lock expired", record(3, 61*time.Second, 60*time.Second), 0, time.Time{}, time.Time{}, true},
+		{"unknown, fast lock renewed 5 s ago", record(3, 5*time.Second, fastTTL), 0, time.Time{}, time.Time{}, false},
+		{"known, heard just now", record(3, 30*time.Second, 60*time.Second), 3, ago(time.Second), time.Time{}, false},
+		{"known, silent for 8 s, lock renewed 30 s ago", record(3, 30*time.Second, 60*time.Second), 3, ago(8 * time.Second), time.Time{}, true},
+		{"known, silent for 8 s, lock renewed 1 s ago", record(3, time.Second, fastTTL), 3, ago(8 * time.Second), time.Time{}, false},
+		{"heard an older term: unknown", record(4, 30*time.Second, 60*time.Second), 3, ago(8 * time.Second), time.Time{}, false},
+		{"heard too long ago: unknown", record(3, 30*time.Second, 60*time.Second), 3, ago(followerKnownWindow + time.Second), time.Time{}, false},
+		{"record of an earlier release, fresh", &election.LockRecord{Term: 3, LastSeenNano: ago(time.Second).UnixNano()}, 0, time.Time{}, time.Time{}, false},
+		{"record of an earlier release, stale", &election.LockRecord{Term: 3, LastSeenNano: ago(7 * time.Second).UnixNano()}, 0, time.Time{}, time.Time{}, true},
+		{"promise running where the other rules allow", record(3, 30*time.Second, 20*time.Second), 3, ago(8 * time.Second), ago(500 * time.Millisecond), false},
+		{"promise ran out, lock expired", record(3, 30*time.Second, 20*time.Second), 3, ago(8 * time.Second), ago(promiseTTL), true},
+		{"promised to an older term", record(4, 30*time.Second, 20*time.Second), 3, ago(500 * time.Millisecond), ago(500 * time.Millisecond), true},
+		{"promised, lock released", &election.LockRecord{Term: 3}, 3, ago(500 * time.Millisecond), ago(500 * time.Millisecond), true},
 	}
 	for _, tc := range cases {
-		if got := mayTakeOver(tc.rec, tc.heardTerm, tc.heardAt, now); got != tc.want {
+		if got := mayTakeOver(tc.rec, tc.heardTerm, tc.heardAt, tc.promised, now); got != tc.want {
 			t.Errorf("%s: mayTakeOver = %v, want %v", tc.name, got, tc.want)
 		}
 	}

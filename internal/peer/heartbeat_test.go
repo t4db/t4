@@ -294,3 +294,75 @@ func TestLeaderDropsStalledFollower(t *testing.T) {
 	}
 	t.Logf("stalled follower dropped after %v", time.Since(start).Round(time.Millisecond))
 }
+
+// TestFollowerPromises: a follower promises on the leader's heartbeats, and
+// the leader counts each promise from before the follower received the
+// heartbeat, so the promise it relies on ends first. Once the follower stops
+// hearing the leader, its promises stop.
+func TestFollowerPromises(t *testing.T) {
+	srv := peer.NewServer(1000, 0, nil)
+	proxy := newStallingProxy(t, startServer(t, srv))
+	cli := peer.NewClient(proxy.Addr(), "follower-1", 0, nil, nil, nil)
+	defer cli.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = cli.Follow(ctx, 1, noopWAL, func([]wal.Entry) error { return nil }) }()
+	waitConnected(t, srv, 1)
+
+	deadline := time.Now().Add(5 * peer.HeartbeatInterval)
+	for srv.Promised("follower-1").IsZero() {
+		if time.Now().After(deadline) {
+			t.Fatal("leader never received a promise")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	leader, follower := srv.Promised("follower-1"), cli.Promised()
+	if follower.Before(leader) {
+		t.Fatalf("leader counts the promise from %v, after the follower received the heartbeat (%v)", leader, follower)
+	}
+	if since := time.Since(leader); since > peer.PromiseTTL {
+		t.Fatalf("latest promise is %v old, want under PromiseTTL", since)
+	}
+
+	proxy.stall()
+	time.Sleep(peer.HeartbeatTimeout)
+	if since := time.Since(srv.Promised("follower-1")); since < peer.PromiseTTL {
+		t.Fatalf("leader still has a running promise %v after the follower went silent", since)
+	}
+	if since := time.Since(cli.Promised()); since < peer.PromiseTTL {
+		t.Fatalf("follower still promising %v after it stopped hearing the leader", since)
+	}
+}
+
+// TestOldLeaderGetsNoPromise: a leader that does not stamp its heartbeats
+// gets ACKs without promises, and the follower promises nothing.
+func TestOldLeaderGetsNoPromise(t *testing.T) {
+	srv := peer.NewServer(1000, 0, nil)
+	cli := peer.NewClient(startServer(t, noStampLeader{srv}), "follower-1", 0, nil, nil, nil)
+	defer cli.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = cli.Follow(ctx, 1, noopWAL, func([]wal.Entry) error { return nil }) }()
+	waitConnected(t, srv, 1)
+	time.Sleep(3 * peer.HeartbeatInterval)
+	if _, heard := cli.LastHeard(); heard.IsZero() {
+		t.Fatal("no heartbeat heard")
+	}
+	if at := cli.Promised(); !at.IsZero() {
+		t.Fatalf("follower promised (%v) to a leader that does not take promises", at)
+	}
+	if at := srv.Promised("follower-1"); !at.IsZero() {
+		t.Fatalf("leader recorded a promise (%v) it did not ask for", at)
+	}
+}
+
+// noStampLeader hides the follower's promise request, as a leader that
+// predates promises would.
+type noStampLeader struct{ *peer.Server }
+
+func (s noStampLeader) Follow(req *peer.FollowRequest, stream peer.WalStream_FollowServer) error {
+	req.Promises = false
+	return s.Server.Follow(req, stream)
+}

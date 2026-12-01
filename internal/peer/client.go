@@ -40,6 +40,12 @@ const HeartbeatInterval = 500 * time.Millisecond
 // catches partitions that drop packets without breaking the connection.
 const HeartbeatTimeout = 4 * HeartbeatInterval
 
+// PromiseTTL is how long a follower promises, with each ACK, not to take
+// over after receiving the leader heartbeat the ACK names. The leader counts
+// the same promise from when it sent that heartbeat, so the promise it relies
+// on ends first (docs/design/fast-takeover.md).
+const PromiseTTL = 2 * HeartbeatInterval
+
 // errLeaderSilent ends a Follow attempt when the leader stopped sending
 // heartbeats; the follower retries like after any other stream failure.
 var errLeaderSilent = status.Error(codes.Unavailable, "leader heartbeat timeout")
@@ -77,6 +83,11 @@ type Client struct {
 	// clock) this follower last received a heartbeat from it.
 	heardTerm atomic.Uint64
 	heardNano atomic.Int64
+
+	// promised is when this follower received the latest heartbeat it
+	// promised on, from the leader of term heardTerm. Unlike heardNano it
+	// keeps the monotonic reading: a wall-clock jump must not end a promise.
+	promised atomic.Pointer[time.Time]
 
 	// uploadedSeq is the last UploadedSeq the leader's heartbeats carried.
 	uploadedSeq atomic.Int64
@@ -122,6 +133,27 @@ func (c *Client) LastHeard() (term uint64, at time.Time) {
 func (c *Client) SetLastHeard(term uint64, at time.Time) {
 	c.heardTerm.Store(term)
 	c.heardNano.Store(at.UnixNano())
+}
+
+// Promised returns when this follower received the latest leader heartbeat
+// it promised on, or the zero time if it never promised. It must not take
+// over from that leader's term (LastHeard) within PromiseTTL of it.
+func (c *Client) Promised() time.Time {
+	if at := c.promised.Load(); at != nil {
+		return *at
+	}
+	return time.Time{}
+}
+
+// SetPromised records a promise made on a heartbeat received at at, and
+// seeds a client that replaces another one, as SetLastHeard does.
+func (c *Client) SetPromised(at time.Time) {
+	for {
+		cur := c.promised.Load()
+		if at.IsZero() || cur != nil && !at.After(*cur) || c.promised.CompareAndSwap(cur, &at) {
+			return
+		}
+	}
 }
 
 // SetLastTermFn sets how the client reads the term of the last entry in the
@@ -358,6 +390,7 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 		NodeID:       c.nodeID,
 		Heartbeats:   true,
 		WALFormat:    wal.WALFormatVersion,
+		Promises:     true,
 	}
 	// Terms start at 1: zero means a store too old to record its last term,
 	// which the leader cannot verify and must not take for divergence.
@@ -379,15 +412,22 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 	// repeats its latest ACK, which the leader treats as a no-op. It sends
 	// them only while it hears the leader, so the leader hearing this
 	// follower proves the follower heard it less than HeartbeatTimeout
-	// earlier; the leader's lease relies on that. gRPC forbids concurrent
-	// sends on one stream, hence sendMu.
+	// earlier; the leader's lease relies on that. Each ACK also promises on
+	// the latest stamped heartbeat (PromiseTTL), recorded before it is sent.
+	// gRPC forbids concurrent sends on one stream, hence sendMu.
 	var sendMu sync.Mutex
 	var ackedSeq atomic.Int64
 	ackedSeq.Store(fromRev - 1)
+	var stamp atomic.Pointer[heartbeatStamp] // latest stamped heartbeat on this stream
 	sendAck := func(seq int64) error {
 		sendMu.Lock()
 		defer sendMu.Unlock()
-		return stream.SendAck(seq)
+		var promise int64
+		if hb := stamp.Load(); hb != nil {
+			promise = hb.sent
+			c.SetPromised(hb.at)
+		}
+		return stream.SendAck(seq, promise)
 	}
 	go func() {
 		t := time.NewTicker(HeartbeatInterval)
@@ -424,7 +464,11 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 			if msg.Heartbeat {
 				c.leaderHeartbeats.Store(true)
 				c.heardTerm.Store(msg.Term)
-				c.heardNano.Store(time.Now().UnixNano())
+				now := time.Now()
+				c.heardNano.Store(now.UnixNano())
+				if msg.Sent > 0 {
+					stamp.Store(&heartbeatStamp{sent: msg.Sent, at: now})
+				}
 				if msg.UploadedSeq > 0 {
 					c.uploadedSeq.Store(msg.UploadedSeq)
 				}
@@ -562,4 +606,10 @@ func (c *Client) ForwardWrite(ctx context.Context, req *ForwardRequest) (*Forwar
 		return nil, err
 	}
 	return NewWalStreamClient(conn).Forward(ctx, req)
+}
+
+// heartbeatStamp is a stamped leader heartbeat as a follower received it.
+type heartbeatStamp struct {
+	sent int64     // the leader's Sent stamp
+	at   time.Time // when it arrived
 }
