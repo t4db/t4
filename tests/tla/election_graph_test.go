@@ -82,7 +82,7 @@ func readElectionGraph(path string) (electionGraph, error) {
 	if err != nil {
 		return graph, err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	scanner := bufio.NewScanner(file)
 	closed := false

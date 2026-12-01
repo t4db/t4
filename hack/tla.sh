@@ -9,7 +9,7 @@ jar="$("$repo_root/hack/download-tla.sh")"
 (
   cd "$repo_root/specs/tla/election"
   java -Xmx1g -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
-    -deadlock -noGenerateSpecTE -workers 1 -metadir "$work/states" \
+    -deadlock -workers 1 -metadir "$work/states" \
     -dump dot,actionlabels "$work/election.dot" -config Election.cfg Election.tla
 )
 

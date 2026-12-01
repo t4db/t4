@@ -2,8 +2,8 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-version=1.8.0
-sha256=fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713
+version=1.7.4
+sha256=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
 jar_dir="${TLA_TOOLS_DIR:-$repo_root/.tmp/tla}"
 jar_path="${TLA2TOOLS_JAR:-$jar_dir/tla2tools-$version.jar}"
 
