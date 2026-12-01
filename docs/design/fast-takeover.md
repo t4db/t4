@@ -118,8 +118,11 @@ A listed follower may take over when all of these hold, checked on the lock
 record its conditional write replaces:
 
 1. It is listed in that record.
-2. It has not heard the leader for `takeoverAfter`, which is longer than
-   `promiseTTL`.
+2. It has heard that leader since its process started, and not for
+   `takeoverAfter` since, which is longer than `promiseTTL`. Promises are
+   not kept on disk. A follower that restarts may have promised just
+   before it stopped, so it takes over by the slow rules until it hears
+   the leader again.
 3. The fence does not block it (unchanged).
 
 Rule 1 resolves the race with a live leader. A leader that is alive and can
