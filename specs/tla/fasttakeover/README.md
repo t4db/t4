@@ -35,7 +35,7 @@ the latest term in the lock.
 |---|---|
 | `FastTakeover.cfg` | `ReadSafe` holds |
 | `FastTakeover-2n.cfg` | `ReadSafe` holds; 2 nodes, `MaxTerm` 3 (793K distinct states, 4 min) |
-| `FastTakeover-3n.cfg` | `ReadSafe` holds; 3 nodes, `MaxTerm` 2 |
+| `FastTakeover-3n.cfg` | `ReadSafe` holds; 3 nodes, `MaxTerm` 2 (523M distinct states, depth 39, 6 h) |
 | `FastTakeover-unsafe.cfg` | `ReadSafe` violated: `TakeoverAfter < PromiseTTL` |
 | `FastTakeover-reach.cfg` | with `-continue`, both invariants violated: a fast takeover happens, and a leader serves while it counts promises |
 
