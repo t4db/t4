@@ -385,7 +385,7 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 	// on a dead connection opening the stream can block too.
 	var lastRecv atomic.Int64 // unix nanos of the last message from the leader; 0 until the first
 	streamStart := time.Now()
-	var silent atomic.Bool
+	var silentFor atomic.Int64 // how long the leader was unheard when the watchdog fired; 0 until then
 	go func() {
 		t := time.NewTicker(c.heartbeatInterval())
 		defer t.Stop()
@@ -399,7 +399,7 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 					ref = time.Unix(0, heard)
 				}
 				if c.leaderHeartbeats.Load() && len(msgC) == 0 && time.Since(ref) > HeartbeatTimeout {
-					silent.Store(true)
+					silentFor.Store(int64(time.Since(ref)))
 					streamCancel()
 					return
 				}
@@ -408,7 +408,7 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 				takeoverAfter := time.Duration(c.takeoverAfter.Load())
 				if _, at := c.LastHeard(); takeoverAfter > 0 && !at.IsZero() && len(msgC) == 0 &&
 					time.Since(at) >= takeoverAfter {
-					silent.Store(true)
+					silentFor.Store(int64(time.Since(at)))
 					streamCancel()
 					return
 				}
@@ -420,10 +420,11 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 	// silenced turns an error caused by the watchdog into errLeaderSilent
 	// and drops the connection, which gRPC may not know is dead.
 	silenced := func(err error) error {
-		if !silent.Load() || ctx.Err() != nil {
+		if silentFor.Load() == 0 || ctx.Err() != nil {
 			return err
 		}
-		c.log.Warnf("peer: no heartbeat from leader %s for %v — reconnecting", c.leaderAddr, HeartbeatTimeout)
+		c.log.Warnf("peer: no heartbeat from leader %s for %v — reconnecting", c.leaderAddr,
+			time.Duration(silentFor.Load()).Round(time.Millisecond))
 		c.resetConn()
 		return errLeaderSilent
 	}
