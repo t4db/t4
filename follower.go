@@ -21,7 +21,7 @@ import (
 // followLoop receives WAL entries from the leader and applies them locally.
 // On ErrLeaderUnreachable it attempts a TakeOver election.
 func (n *Node) followLoop(bgCtx context.Context) {
-	lock := election.NewLock(n.cfg.ObjectStore, n.cfg.NodeID, n.cfg.AdvertisePeerAddr)
+	lock := n.newLock()
 	cli := n.peerCli
 	// fromRev is the next WAL/peer-stream sequence to request: after the WAL
 	// tail, which may run past what is applied (followerLog). The peer
@@ -44,7 +44,8 @@ func (n *Node) followLoop(bgCtx context.Context) {
 		// it last did if the lock lists it, and knownTakeoverDelay after
 		// otherwise (see mayTakeOver); try from the first, not only once
 		// FollowerMaxRetries reconnects have failed.
-		cli.SetTakeoverAfter(takeoverAfter)
+		cli.SetTakeoverAfter(takeoverAfterOf(n.cfg.HeartbeatInterval))
+		cli.SetHeartbeatInterval(n.cfg.HeartbeatInterval)
 		err := cli.Follow(
 			bgCtx,
 			fromRev,
@@ -551,4 +552,11 @@ func replayDiverged(err error, current uint64) (uint64, bool) {
 		return current, true
 	}
 	return 0, false
+}
+
+// newLock returns this node's handle on the leader lock.
+func (n *Node) newLock() *election.Lock {
+	l := election.NewLock(n.cfg.ObjectStore, n.cfg.NodeID, n.cfg.AdvertisePeerAddr)
+	l.SetHeartbeatInterval(n.cfg.HeartbeatInterval)
+	return l
 }

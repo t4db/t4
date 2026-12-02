@@ -531,6 +531,9 @@ func Open(cfg Config) (*Node, error) {
 	if cfg.LeaderWatchInterval < minLeaderWatchInterval {
 		return nil, fmt.Errorf("t4: LeaderWatchInterval %v is below the minimum of %v", cfg.LeaderWatchInterval, minLeaderWatchInterval)
 	}
+	if cfg.HeartbeatInterval < minHeartbeatInterval || cfg.HeartbeatInterval > heartbeatInterval {
+		return nil, fmt.Errorf("t4: HeartbeatInterval %v is outside %v to %v", cfg.HeartbeatInterval, minHeartbeatInterval, heartbeatInterval)
+	}
 
 	log := cfg.Logger
 	cp := checkpoint.New(log)
@@ -1103,7 +1106,7 @@ func (n *Node) updateMetrics() {
 
 // electAndStart runs leader election and configures the node as leader or follower.
 func (n *Node) electAndStart(bgCtx context.Context) error {
-	lock := election.NewLock(n.cfg.ObjectStore, n.cfg.NodeID, n.cfg.AdvertisePeerAddr)
+	lock := n.newLock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

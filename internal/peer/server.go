@@ -1,6 +1,7 @@
 package peer
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -96,6 +97,9 @@ type Server struct {
 	// uploaded reports the sequence object storage holds every entry up to;
 	// heartbeats carry it to followers (SetUploadedSource).
 	uploaded atomic.Pointer[func() (int64, bool)]
+	// heartbeatEvery is how often this leader sends heartbeats; 0 means
+	// HeartbeatInterval. Promises on them last PromiseTTLOf it.
+	heartbeatEvery atomic.Int64
 
 	mu              sync.Mutex
 	buf             *entryBuffer
@@ -176,6 +180,16 @@ func NewServer(cap, maxBytes int, log peerLogger) *Server {
 		epoch:            time.Now(),
 		log:              log,
 	}
+}
+
+// SetHeartbeatInterval sets how often this leader sends heartbeats, at most
+// HeartbeatInterval, and with it how long followers' promises last.
+func (s *Server) SetHeartbeatInterval(d time.Duration) {
+	s.heartbeatEvery.Store(int64(d))
+}
+
+func (s *Server) heartbeatInterval() time.Duration {
+	return cmp.Or(time.Duration(s.heartbeatEvery.Load()), HeartbeatInterval)
 }
 
 // ConnectedFollowers returns the number of followers currently streaming
@@ -325,7 +339,7 @@ func (p *PromiseSet) IDs() []string { return p.ids }
 func (p *PromiseSet) Hold(now time.Time) bool {
 	for _, st := range p.stamps {
 		v := st.Load()
-		if v == 0 || !now.Before(p.srv.sentAt(v).Add(PromiseTTL)) {
+		if v == 0 || !now.Before(p.srv.sentAt(v).Add(PromiseTTLOf(p.srv.heartbeatInterval()))) {
 			return false
 		}
 	}
@@ -347,7 +361,7 @@ func (s *Server) InSync(now time.Time, listed []string, seq int64, evictAfter ti
 		}
 		age := now.Sub(s.sentAt(m.promised.Load()))
 		keep := slices.Contains(listed, id) && age < evictAfter
-		join := m.connected && age < PromiseTTL && s.followerAckRevs[id] >= seq
+		join := m.connected && age < PromiseTTLOf(s.heartbeatInterval()) && s.followerAckRevs[id] >= seq
 		if keep || join {
 			ids = append(ids, id)
 		}
@@ -764,7 +778,7 @@ func (s *Server) Follow(req *FollowRequest, stream WalStream_FollowServer) error
 	// this leader sends them, and then one every HeartbeatInterval. It
 	// repeats its latest ACK as often, so silence means it is gone. The
 	// ticker also drives the ACK progress check for every follower.
-	tick := time.NewTicker(HeartbeatInterval)
+	tick := time.NewTicker(s.heartbeatInterval())
 	defer tick.Stop()
 	// First on the stream, so the follower knows this leader sends them.
 	if req.Visible {

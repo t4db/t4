@@ -169,6 +169,10 @@ func TestMayTakeOver(t *testing.T) {
 		rec.InSync = []string{"another", "me"}
 		return rec
 	}
+	fast := func(rec *election.LockRecord) *election.LockRecord {
+		rec.HeartbeatNano = int64(100 * time.Millisecond)
+		return rec
+	}
 	cases := []struct {
 		name      string
 		rec       *election.LockRecord
@@ -198,6 +202,10 @@ func TestMayTakeOver(t *testing.T) {
 		{"listed, never promised", listed(record(3, time.Second, fastTTL)), 3, ago(takeoverAfter), time.Time{}, false},
 		{"listed by a later term", listed(record(4, time.Second, fastTTL)), 3, ago(takeoverAfter), ago(takeoverAfter), false},
 		{"not listed, silent for takeoverAfter, lock fresh", record(3, time.Second, fastTTL), 3, ago(takeoverAfter), ago(takeoverAfter), false},
+		// A leader heartbeating every 100 ms is taken over by its timings.
+		{"100 ms leader, listed, silent for its takeoverAfter", fast(listed(record(3, time.Second, fastTTL))), 3, ago(takeoverAfterOf(100 * time.Millisecond)), ago(takeoverAfterOf(100 * time.Millisecond)), true},
+		{"100 ms leader, listed, silent for less", fast(listed(record(3, time.Second, fastTTL))), 3, ago(takeoverAfterOf(100*time.Millisecond) - 50*time.Millisecond), ago(takeoverAfterOf(100*time.Millisecond) - 50*time.Millisecond), false},
+		{"100 ms leader, promise running", fast(record(3, 30*time.Second, 20*time.Second)), 3, ago(8 * time.Second), ago(promiseTTLOf(100*time.Millisecond) - 50*time.Millisecond), false},
 	}
 	for _, tc := range cases {
 		if got := mayTakeOver(tc.rec, "me", tc.heardTerm, tc.heardAt, tc.promised, now); got != tc.want {
@@ -335,17 +343,34 @@ func TestLeaseTimingInvariants(t *testing.T) {
 		"a follower must stop counting itself as known before the leader forgets it")
 	check(knownTakeoverDelay < followerKnownWindow,
 		"a known follower must be able to take over while it is still known")
-	check(promiseTTL >= 3*heartbeatInterval,
-		"a late heartbeat must not let a promise run out")
-	check(takeoverAfter > promiseTTL,
-		"a listed follower must wait out its promise, with room for clock rates to differ")
-	check(evictAfter < takeoverAfter,
-		"a live leader must unlist a follower it lost before that follower may take over")
-	check(evictAfter < promiseTTL,
-		"a live leader should unlist a follower it lost before its reads stop")
+	check(promiseTTL == promiseTTLOf(heartbeatInterval) && takeoverAfter == takeoverAfterOf(heartbeatInterval) &&
+		evictAfter == evictAfterOf(heartbeatInterval), "the constants must be the default interval's timings")
+	for _, hb := range []time.Duration{minHeartbeatInterval, 100 * time.Millisecond, heartbeatInterval} {
+		check(promiseTTLOf(hb) >= 3*hb,
+			fmt.Sprintf("a late heartbeat must not let a promise run out (%v)", hb))
+		check(takeoverAfterOf(hb) > promiseTTLOf(hb),
+			fmt.Sprintf("a listed follower must wait out its promise, with room for clock rates to differ (%v)", hb))
+		check(evictAfterOf(hb) < takeoverAfterOf(hb),
+			fmt.Sprintf("a live leader must unlist a follower it lost before that follower may take over (%v)", hb))
+		check(evictAfterOf(hb) < promiseTTLOf(hb),
+			fmt.Sprintf("a live leader should unlist a follower it lost before its reads stop (%v)", hb))
+		check(promiseTTLOf(hb) <= promiseTTL,
+			fmt.Sprintf("followers of earlier releases wait out promiseTTL, so no leader may count on longer (%v)", hb))
+	}
 	for _, interval := range []time.Duration{minLeaderWatchInterval, 20 * time.Second, 5 * time.Minute, time.Hour} {
 		n := &Node{cfg: Config{LeaderWatchInterval: interval}}
 		check(interval < n.slowTTL()-leaseSafetyMargin,
 			fmt.Sprintf("a slow lease must outlast the slow renewal interval (%v)", interval))
+	}
+}
+
+// TestHeartbeatIntervalBounds: a leader may not heartbeat less often than
+// nodes of earlier releases assume, nor absurdly often.
+func TestHeartbeatIntervalBounds(t *testing.T) {
+	for _, hb := range []time.Duration{minHeartbeatInterval - time.Millisecond, heartbeatInterval + time.Millisecond} {
+		if n, err := Open(Config{DataDir: t.TempDir(), HeartbeatInterval: hb}); err == nil {
+			_ = n.Close()
+			t.Errorf("Open accepted HeartbeatInterval %v", hb)
+		}
 	}
 }

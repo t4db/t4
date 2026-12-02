@@ -1,6 +1,7 @@
 package peer
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"math"
@@ -41,8 +42,10 @@ const (
 const LeaderLivenessTTL = 3 * FollowerRetryInterval // 6 seconds
 
 // HeartbeatInterval is how often the leader and each follower send each other
-// a heartbeat on the Follow stream when both support it. Several fit in a
-// PromiseTTL, so one late heartbeat does not let a promise run out.
+// a heartbeat on the Follow stream when both support it, unless set shorter
+// (Server.SetHeartbeatInterval, Client.SetHeartbeatInterval). Several fit in
+// a PromiseTTL, so one late heartbeat does not let a promise run out. Nodes
+// of earlier releases assume it, so no leader may use a longer one.
 const HeartbeatInterval = 250 * time.Millisecond
 
 // HeartbeatTimeout is how long either side of a Follow stream waits without
@@ -56,6 +59,10 @@ const HeartbeatTimeout = 2 * time.Second
 // the same promise from when it sent that heartbeat, so the promise it relies
 // on ends first (docs/design/fast-takeover.md).
 const PromiseTTL = 4 * HeartbeatInterval
+
+// PromiseTTLOf returns the PromiseTTL of a leader sending heartbeats every
+// heartbeat.
+func PromiseTTLOf(heartbeat time.Duration) time.Duration { return 4 * heartbeat }
 
 // errLeaderSilent ends a Follow attempt when the leader stopped sending
 // heartbeats; the follower retries like after any other stream failure.
@@ -84,6 +91,7 @@ type Client struct {
 	// for this long; see SetTakeoverAfter. Atomic: followOnce's watchdog can
 	// still be reading it when the next Follow call sets it.
 	takeoverAfter atomic.Int64 // time.Duration
+	heartbeat     atomic.Int64 // time.Duration; 0 means HeartbeatInterval
 
 	// leaderHeartbeats is set once the leader has sent a heartbeat. From
 	// then on every Follow attempt expects them from the start, so an
@@ -199,6 +207,16 @@ func (c *Client) SetLeaderGoneCheck(f func(context.Context) bool) {
 // alone decides.
 func (c *Client) SetTakeoverAfter(d time.Duration) {
 	c.takeoverAfter.Store(int64(d))
+}
+
+// SetHeartbeatInterval sets how often this follower sends heartbeats and
+// checks that the leader is still heard.
+func (c *Client) SetHeartbeatInterval(d time.Duration) {
+	c.heartbeat.Store(int64(d))
+}
+
+func (c *Client) heartbeatInterval() time.Duration {
+	return cmp.Or(time.Duration(c.heartbeat.Load()), HeartbeatInterval)
 }
 
 // Close releases the underlying gRPC connection.
@@ -367,9 +385,9 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 	// on a dead connection opening the stream can block too.
 	var lastRecv atomic.Int64 // unix nanos of the last message from the leader; 0 until the first
 	streamStart := time.Now()
-	var silent atomic.Bool
+	var silentFor atomic.Int64 // how long the leader was unheard when the watchdog fired; 0 until then
 	go func() {
-		t := time.NewTicker(HeartbeatInterval)
+		t := time.NewTicker(c.heartbeatInterval())
 		defer t.Stop()
 		for {
 			select {
@@ -381,7 +399,7 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 					ref = time.Unix(0, heard)
 				}
 				if c.leaderHeartbeats.Load() && len(msgC) == 0 && time.Since(ref) > HeartbeatTimeout {
-					silent.Store(true)
+					silentFor.Store(int64(time.Since(ref)))
 					streamCancel()
 					return
 				}
@@ -390,7 +408,7 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 				takeoverAfter := time.Duration(c.takeoverAfter.Load())
 				if _, at := c.LastHeard(); takeoverAfter > 0 && !at.IsZero() && len(msgC) == 0 &&
 					time.Since(at) >= takeoverAfter {
-					silent.Store(true)
+					silentFor.Store(int64(time.Since(at)))
 					streamCancel()
 					return
 				}
@@ -402,10 +420,11 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 	// silenced turns an error caused by the watchdog into errLeaderSilent
 	// and drops the connection, which gRPC may not know is dead.
 	silenced := func(err error) error {
-		if !silent.Load() || ctx.Err() != nil {
+		if silentFor.Load() == 0 || ctx.Err() != nil {
 			return err
 		}
-		c.log.Warnf("peer: no heartbeat from leader %s for %v — reconnecting", c.leaderAddr, HeartbeatTimeout)
+		c.log.Warnf("peer: no heartbeat from leader %s for %v — reconnecting", c.leaderAddr,
+			time.Duration(silentFor.Load()).Round(time.Millisecond))
 		c.resetConn()
 		return errLeaderSilent
 	}
@@ -458,7 +477,7 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 		return stream.SendAck(seq, promise)
 	}
 	go func() {
-		t := time.NewTicker(HeartbeatInterval)
+		t := time.NewTicker(c.heartbeatInterval())
 		defer t.Stop()
 		for {
 			select {

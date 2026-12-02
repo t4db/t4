@@ -97,6 +97,7 @@ func (n *Node) becomeLeader(bgCtx context.Context, lock *election.Lock, rec *ele
 	w2.Start(bgCtx)
 
 	peerSrv := peer.NewServer(n.cfg.PeerBufferSize, n.cfg.PeerBufferBytes, n.log)
+	peerSrv.SetHeartbeatInterval(n.cfg.HeartbeatInterval)
 	peerSrv.SetTerm(rec.Term)
 	peerSrv.SetUploadedSource(w2.UploadedThrough)
 	// A database with the meta keyspace, or one Open is about to create with
@@ -268,7 +269,9 @@ func (n *Node) watchLoop(ctx context.Context, lock *election.Lock, term uint64) 
 	if n.peerSrv != nil {
 		disconnectC = n.peerSrv.DisconnectC
 	}
-	check := time.NewTicker(leaderCheckInterval)
+	// The leader re-evaluates its mode every heartbeat, so that it unlists a
+	// silent follower soon after evictAfter.
+	check := time.NewTicker(n.cfg.HeartbeatInterval)
 	defer check.Stop()
 	slowInterval := n.cfg.LeaderWatchInterval
 	var listed []string // the followers the lock lists, as last written
@@ -410,7 +413,7 @@ func (n *Node) watchLoop(ctx context.Context, lock *election.Lock, term uint64) 
 		default:
 			continue
 		}
-		if now.Sub(lastAttempt) < leaderCheckInterval {
+		if now.Sub(lastAttempt) < n.cfg.HeartbeatInterval {
 			continue // at most one attempt per check interval
 		}
 		lastAttempt = now
