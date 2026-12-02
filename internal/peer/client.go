@@ -24,6 +24,15 @@ import (
 // computing how long to poll S3 after a follower disconnect.
 const FollowerRetryInterval = 2 * time.Second
 
+// A follower that lost an election dials the winner before the winner serves.
+// Toward a leader not yet heard, the first quickRetries attempts come after
+// firstRetryInterval, doubling (1.5 s in all), and don't count toward
+// maxRetries, so a leader that never answers is given up on no sooner.
+const (
+	firstRetryInterval = 100 * time.Millisecond
+	quickRetries       = 4
+)
+
 // LeaderLivenessTTL is the maximum age of a lock record's LastSeenNano for
 // which a follower will back off from attempting TakeOver. The leader refreshes
 // LastSeenNano at most every FollowerRetryInterval while it has connected
@@ -258,7 +267,7 @@ func (c *Client) getConn() (*grpc.ClientConn, error) {
 //   - an error wrapping wal.ErrUnknownOp when the leader sent an entry this
 //     binary cannot apply (the leader runs a newer, incompatible release).
 func (c *Client) Follow(ctx context.Context, fromRev int64, walFn func([]wal.Entry) error, applyFn func([]wal.Entry) error) error {
-	consecutiveFailures := 0
+	consecutiveFailures, quick := 0, 0
 	for {
 		nextSeq, err := c.followOnce(ctx, fromRev, walFn, applyFn)
 
@@ -284,9 +293,15 @@ func (c *Client) Follow(ctx context.Context, fromRev int64, walFn func([]wal.Ent
 			return err
 		}
 
-		if nextSeq > fromRev {
+		_, heard := c.LastHeard()
+		quickRetry := false
+		switch {
+		case nextSeq > fromRev:
 			consecutiveFailures = 0
-		} else {
+		case heard.IsZero() && quick < quickRetries:
+			quick++
+			quickRetry = true
+		default:
 			consecutiveFailures++
 		}
 		fromRev = nextSeq
@@ -301,10 +316,16 @@ func (c *Client) Follow(ctx context.Context, fromRev int64, walFn func([]wal.Ent
 			return ErrLeaderUnreachable
 		}
 		wait := FollowerRetryInterval
+		if quickRetry {
+			wait = firstRetryInterval << (quick - 1)
+			// A fresh connection: gRPC would fail the attempt fast while it
+			// backs off from the last failed dial, a full second at first.
+			c.resetConn()
+		}
 		takeoverAfter := time.Duration(c.takeoverAfter.Load())
 		// Even after a stream that made progress: the watchdog may have ended
 		// it because the leader went unheard for takeoverAfter.
-		if _, heard := c.LastHeard(); takeoverAfter > 0 && !heard.IsZero() {
+		if takeoverAfter > 0 && !heard.IsZero() {
 			left := takeoverAfter - time.Since(heard)
 			if left <= 0 {
 				c.log.Debugf("peer: leader unheard for %v after %d attempts", time.Since(heard).Round(time.Millisecond), consecutiveFailures)
