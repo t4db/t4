@@ -214,11 +214,11 @@ about 2 s, against 7 s today.
 ## Plan
 
 1. **This document**, then the TLA+ model. No Go until the model passes.
-2. **Promises on heartbeats:** the stream greeting, the promise accounting on
-   both sides, and `checkLease`. Followers aren't listed yet, so behaviour is
-   unchanged.
-3. **Listing and removal** in the lock, and the fence write combined with
-   removal.
+2. **Promises on heartbeats:** the stream greeting and the promise accounting
+   on both sides. Followers aren't listed yet, so behaviour is unchanged.
+3. **Listing and removal** in the lock, the fence write combined with
+   removal, and `checkLease`, which has nothing to check until followers are
+   listed.
 4. **The takeover rule for listed followers**, then the new timing constants.
 5. **Jepsen nemeses and a failover-time metric.**
 6. **Docs:** `consistency.md`, `failure-scenarios.md`, `operations.md`.
