@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -365,4 +366,49 @@ type noStampLeader struct{ *peer.Server }
 func (s noStampLeader) Follow(req *peer.FollowRequest, stream peer.WalStream_FollowServer) error {
 	req.Promises = false
 	return s.Server.Follow(req, stream)
+}
+
+// TestInSync: a follower joins once it promises and has ACKed the given
+// sequence; once listed it stays until its promises are evictAfter old, and
+// PromisesHold fails as soon as its promise has run out.
+func TestInSync(t *testing.T) {
+	srv := peer.NewServer(1000, 0, nil)
+	proxy := newStallingProxy(t, startServer(t, srv))
+	cli := peer.NewClient(proxy.Addr(), "follower-1", 0, nil, nil, nil)
+	defer cli.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = cli.Follow(ctx, 1, noopWAL, func([]wal.Entry) error { return nil }) }()
+	waitConnected(t, srv, 1)
+	for srv.Promised("follower-1").IsZero() {
+		time.Sleep(20 * time.Millisecond)
+	}
+	const evict = 3 * peer.HeartbeatInterval
+	ids := []string{"follower-1"}
+	if got := srv.InSync(time.Now(), nil, 0, evict); !slices.Equal(got, ids) {
+		t.Fatalf("InSync = %v, want %v", got, ids)
+	}
+	if got := srv.InSync(time.Now(), nil, 5, evict); len(got) != 0 {
+		t.Fatalf("InSync with an unACKed sequence = %v, want none", got)
+	}
+	if !srv.PromisesHold(ids, time.Now()) || srv.PromisesHold([]string{"stranger"}, time.Now()) {
+		t.Fatal("PromisesHold wrong for a promising follower or a stranger")
+	}
+
+	proxy.stall()
+	promised := srv.Promised("follower-1")
+	ranOut := promised.Add(peer.PromiseTTL)
+	if srv.PromisesHold(ids, ranOut) {
+		t.Fatal("PromisesHold past the promise")
+	}
+	if got := srv.InSync(ranOut, ids, 0, evict); !slices.Equal(got, ids) {
+		t.Fatalf("listed follower dropped before evictAfter: %v", got)
+	}
+	if got := srv.InSync(ranOut, nil, 0, evict); len(got) != 0 {
+		t.Fatalf("follower without a running promise joined: %v", got)
+	}
+	if got := srv.InSync(promised.Add(evict), ids, 0, evict); len(got) != 0 {
+		t.Fatalf("listed follower kept at evictAfter: %v", got)
+	}
 }

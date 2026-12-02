@@ -356,6 +356,9 @@ type Node struct {
 	// agree (docs/design/takeover-fence.md).
 	objectStoreComplete     atomic.Bool
 	lockObjectStoreComplete atomic.Bool
+	// inSync is the followers whose promises the lease depends on: those
+	// the lock may list (see lease.go). Sorted; nil while none.
+	inSync atomic.Pointer[[]string]
 
 	entriesSinceCheckpoint int64
 

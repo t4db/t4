@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -142,6 +143,8 @@ func (n *Node) becomeLeader(bgCtx context.Context, lock *election.Lock, rec *ele
 	// TryAcquire never set it) and here.
 	n.objectStoreComplete.Store(false)
 	n.lockObjectStoreComplete.Store(false)
+	// Nor does a new term list anyone.
+	n.inSync.Store(nil)
 	// Every client lease counts as renewed now (see lease_keepalive.go).
 	n.renewals.startTerm(time.Now())
 	n.storeRole(roleLeader)
@@ -206,7 +209,7 @@ func (n *Node) holdLock(lock *election.Lock, rec *election.LockRecord) (release 
 				return // superseded; watchLoop's first renewal steps down
 			}
 			if err == nil {
-				err = lock.Renew(ctx, rec.Term, n.cfg.AdvertisePeerAddr, etag, rec.Fence(), rec.ObjectStoreComplete, start, fastTTL)
+				err = lock.Renew(ctx, rec.Term, n.cfg.AdvertisePeerAddr, etag, rec.Fence(), rec.ObjectStoreComplete, rec.InSync, start, fastTTL)
 			}
 			cancel()
 			if errors.Is(err, object.ErrPreconditionFailed) {
@@ -268,6 +271,7 @@ func (n *Node) watchLoop(ctx context.Context, lock *election.Lock, term uint64) 
 	check := time.NewTicker(leaderCheckInterval)
 	defer check.Stop()
 	slowInterval := n.cfg.LeaderWatchInterval
+	var listed []string // the followers the lock lists, as last written
 
 	// stepDown fences writes while cancelling the node's background work,
 	// then stops the peer server so followers lose their streams and find
@@ -335,12 +339,14 @@ func (n *Node) watchLoop(ctx context.Context, lock *election.Lock, term uint64) 
 		// acknowledged only once this renewal has recorded it.
 		complete := n.objectStoreComplete.Load()
 		n.flagWriteStarting(complete)
+		inSync := n.wantInSync(start, listed)
+		n.inSyncWriteStarting(inSync)
 		ttl := fastTTL
 		if slow {
 			ttl = n.slowTTL()
 		}
 		tCtx, tCancel := context.WithTimeout(ctx, 5*time.Second)
-		err = lock.Renew(tCtx, term, n.cfg.AdvertisePeerAddr, etag, election.Fence{Rev: rev, Seq: pos.Seq, Term: pos.Term}, complete, start, ttl)
+		err = lock.Renew(tCtx, term, n.cfg.AdvertisePeerAddr, etag, election.Fence{Rev: rev, Seq: pos.Seq, Term: pos.Term}, complete, inSync, start, ttl)
 		tCancel()
 		if errors.Is(err, object.ErrPreconditionFailed) {
 			stepDown(reason, "renewal precondition failed — lock taken")
@@ -352,6 +358,9 @@ func (n *Node) watchLoop(ctx context.Context, lock *election.Lock, term uint64) 
 		}
 		n.extendLease(start, slow)
 		n.flagWritten(complete)
+		// Unlisting a follower moves the fence past it in the same write.
+		n.inSyncWritten(inSync)
+		listed = inSync
 		n.fenced(seq)
 		return true
 	}
@@ -396,6 +405,8 @@ func (n *Node) watchLoop(ctx context.Context, lock *election.Lock, term uint64) 
 			reason = "slow mode"
 		case n.fencePending():
 			reason = "fence"
+		case !slices.Equal(n.wantInSync(now, listed), listed):
+			reason = "in-sync"
 		default:
 			continue
 		}

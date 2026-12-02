@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -64,7 +65,8 @@ type member struct {
 	lastAck    int64     // highest sequence ACKed, kept after the stream ends
 	visible    bool      // the current stream receives Visible messages
 	// promised is when this leader sent the latest heartbeat the follower
-	// promised on (see PromiseTTL); zero if none on the current stream.
+	// promised on (see PromiseTTL); zero if none. It is kept across the
+	// follower's streams: the promise is the node's, not the stream's.
 	promised time.Time
 }
 
@@ -270,9 +272,9 @@ func (s *Server) heartbeat(term uint64, stamped bool) *WalEntryMsg {
 }
 
 // Promised returns when this leader sent the latest heartbeat that follower
-// id promised on, or the zero time if it has not promised on its current
-// stream. The promise holds until PromiseTTL after that: the follower counts
-// from when it received the heartbeat, which is later.
+// id promised on, or the zero time if it never promised. The promise holds
+// until PromiseTTL after that: the follower counts from when it received the
+// heartbeat, which is later.
 func (s *Server) Promised(id string) time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -280,6 +282,41 @@ func (s *Server) Promised(id string) time.Time {
 		return m.promised
 	}
 	return time.Time{}
+}
+
+// PromisesHold reports whether every follower in ids has a promise running
+// at now.
+func (s *Server) PromisesHold(ids []string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, id := range ids {
+		m := s.members[id]
+		if m == nil || !now.Before(m.promised.Add(PromiseTTL)) {
+			return false
+		}
+	}
+	return true
+}
+
+// InSync returns, sorted, the followers that may be listed as in sync with
+// this leader at now. A follower in listed stays while its latest promise is
+// younger than evictAfter. Any other joins once it is connected, has a
+// promise running and has ACKed seq: listing it costs a lock write, so it
+// should be caught up.
+func (s *Server) InSync(now time.Time, listed []string, seq int64, evictAfter time.Duration) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ids []string
+	for id, m := range s.members {
+		age := now.Sub(m.promised)
+		keep := slices.Contains(listed, id) && !m.promised.IsZero() && age < evictAfter
+		join := m.connected && !m.promised.IsZero() && age < PromiseTTL && s.followerAckRevs[id] >= seq
+		if keep || join {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 // SetTerm records the leader's term, which heartbeats carry.
@@ -594,7 +631,7 @@ func (s *Server) Follow(req *FollowRequest, stream WalStream_FollowServer) error
 		m = &member{}
 		s.members[req.NodeID] = m
 	}
-	*m = member{connected: true, heartbeats: req.Heartbeats, baseSeq: req.FromRevision - 1, lastAck: m.lastAck, visible: req.Visible}
+	*m = member{connected: true, heartbeats: req.Heartbeats, baseSeq: req.FromRevision - 1, lastAck: m.lastAck, visible: req.Visible, promised: m.promised}
 	term, visible := s.term, s.visibleSeq
 	var maxSent int64
 	if len(snapshot) > 0 {
