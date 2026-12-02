@@ -110,10 +110,10 @@ T4 is a **CP system** (Consistent + Partition-tolerant) in cluster mode:
 Leader identity is stored as a record in S3 with an ETag-based conditional update mechanism.
 
 1. **Election:** candidates race to write the lock with `If-None-Match: *` (create if absent) or `If-Match: <etag>` (CAS on takeover). The S3 API guarantees only one candidate wins.
-2. **Heartbeats:** the leader and each follower exchange heartbeats on the WAL stream every 500 ms. A follower sends them only while it hears the leader, so when the leader hears a follower, that follower heard the leader moments before.
+2. **Heartbeats and promises:** the leader and each follower exchange heartbeats on the WAL stream every 250 ms. A follower sends them only while it hears the leader, so when the leader hears a follower, that follower heard the leader moments before. Each one carries a promise not to take over for 1 s, which the leader counts from when it sent the heartbeat the follower answers.
 3. **Renewal:** the leader rewrites the lock with the time the renewal started and how long it stays valid, conditioned on the ETag it read. While it hears every follower it renews every 20 s and the lock stays valid for 60 s (slow mode). When a follower goes silent or leaves, it renews at once and then every 2 s, valid for 6 s (fast mode), for as long as the follower is silent and 60 s after.
-4. **Takeover:** a follower that heard the leader (its term) until recently may promote once it has not heard it for 7 s and the lock has not been renewed for 6 s: by then a live leader has noticed the silence and renews every 2 s. Any other node waits until the lock's validity has passed. A candidate must also not be behind the committed revision recorded in the lock. The check is made on the very lock record the conditional takeover write replaces.
-5. **Lease:** the leader acknowledges writes and serves linearizable reads only while its lease holds: until 2 s before its last renewal's validity ends, and, if the leader is not hearing every follower, no later than 4 s after that renewal started. Otherwise it refuses them with a "no leader" error until it renews again. A write that was already committed when the lease lapsed also gets this error, and may still take effect, as with any etcd write that fails with `Unavailable`.
+4. **Takeover:** the lock lists the followers in sync: connected, promising, and holding every write up to the fence (none when `FollowerWaitMode` is `none`). A listed follower may promote once its last promise has run out and it has not heard the leader for 1.5 s. A follower that is not listed but heard the leader (its term) until recently may promote once it has not heard it for 7 s and the lock has not been renewed for 6 s: by then a live leader has noticed the silence and renews every 2 s. Any other node waits until the lock's validity has passed. A candidate must also not be behind the committed revision recorded in the lock. The check is made on the very lock record the conditional takeover write replaces.
+5. **Lease:** the leader acknowledges writes and serves linearizable reads only while its lease holds: until 2 s before its last renewal's validity ends, and, if the leader is not hearing every follower, no later than 4 s after that renewal started; and only while every listed follower's last promise holds. Otherwise it refuses them with a "no leader" error until it renews again. A listed follower that goes silent for 750 ms is removed from the list with a lock write, which also moves the fence past it; should that write not have landed when the follower's promise runs out, the leader pauses until it does. A write that was already committed when the lease lapsed also gets this error, and may still take effect, as with any etcd write that fails with `Unavailable`.
 6. **Election fence:** before acknowledging a write, the leader makes sure that no node lacking it can pass the fence: every connected follower has it, or the committed revision recorded in the lock covers it. It waits up to 1 s for slow followers, then moves the fence with a lock write.
 7. **Step-down:** if a renewal is rejected with `ErrPreconditionFailed`, or the lock names another node, the leader steps down immediately.
 
@@ -128,8 +128,8 @@ Leader identity is stored as a record in S3 with an ETag-based conditional updat
 ### Follower partitioned from leader (leader can still reach S3)
 
 1. Follower loses the peer stream. Both sides notice within 2 s through missed heartbeats.
-2. Leader switches to fast renewal: it rewrites the lock at once and every 2 s.
-3. Follower exhausts its retry budget and reads the lock: it was renewed within the last 2 s → **does not promote**.
+2. Leader removes the follower from the in-sync list within 750 ms and switches to fast renewal: it rewrites the lock every 2 s.
+3. Follower reads the lock: it is no longer listed, and the lock was renewed within the last 2 s → **does not promote**.
 4. Partition heals → follower reconnects and replays missed WAL entries.
 
 **Result:** no split-brain, no data loss, writes continue uninterrupted on the leader.
@@ -140,11 +140,11 @@ The leader cannot renew the lock, but it keeps hearing its followers, and none o
 
 ### Leader partitioned from S3 and its followers
 
-1. Followers stop hearing the leader, and the leader stops hearing them. The leader's lease falls back to 4 s after its last renewal, which has usually passed already: it stops acknowledging writes and serving linearizable reads.
-2. 7 s after they last heard the leader, and once the lock has not been renewed for 6 s, a follower wins a conditional PUT on the lock and becomes leader.
+1. Followers stop hearing the leader, and the leader stops hearing them. The leader stops acknowledging writes and serving linearizable reads once its listed followers' promises run out, at most 1 s after it sent the last heartbeat they answered (with none listed, 4 s after its last renewal).
+2. 1.5 s after a listed follower last heard the leader, it wins a conditional PUT on the lock and becomes leader. If no follower is listed, a follower waits until it has not heard the leader for 7 s and the lock has not been renewed for 6 s.
 3. The former leader keeps retrying; once it reaches S3 again it sees the new lock and steps down.
 
-**Result:** automatic failover in ~7 s, with no window in which both nodes serve.
+**Result:** automatic failover in ~1.5 s (~7 s with no follower listed), with no window in which both nodes serve.
 
 ### All followers disconnected (leader isolated from followers, connected to S3)
 

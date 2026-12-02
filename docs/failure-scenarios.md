@@ -15,7 +15,7 @@ This document describes how T4 behaves under various failure conditions, what da
 - No data is lost because nothing was durably stored.
 
 **Recovery:**
-- A follower wins election in ~7 s (it may take over 7 s after it last heard the leader, and attempts it then; ~0.3 s with a graceful shutdown broadcast).
+- A follower wins election in ~1.5 s (a follower the lock lists as in sync may take over 1.5 s after it last heard the leader; ~7 s if none is listed, as with `FollowerWaitMode` `none`; ~0.3 s with a graceful shutdown broadcast).
 - The new leader loads the latest S3 checkpoint and replays any WAL segments ahead of it.
 - Clients retry against the new leader.
 
@@ -93,7 +93,7 @@ Any write that completed quorum ACK before the cluster went down exists on all n
 
 **Recovery:**
 - An outage shorter than the lease: the next renewal restores the lease and writes resume. Queued uploads resume automatically.
-- A longer outage: once S3 is back, a follower takes over (about 7 s after the old leader stepped down) and the restarted old leader follows it.
+- A longer outage: once S3 is back, a follower takes over (from about 1.5 s after the old leader stepped down) and the restarted old leader follows it.
 - No manual intervention is needed, provided a supervisor restarts `t4 run` when it exits.
 
 **Tested by:** `TestObjectStoreUnavailableWritesSucceed`, `TestObjectStoreUnavailableRecovery`
@@ -102,7 +102,7 @@ Any write that completed quorum ACK before the cluster went down exists on all n
 
 **Scenario:** the leader cannot reach S3, while its followers can, for example a network fault on the leader's path to S3.
 
-**Outcome:** as in a full outage, the leader keeps serving until its lease ends, then stops serving and, 2 s later, steps down. Its followers no longer hear it, and about 7 s later one of them takes over through S3 and serves. An outage of the leader's path to S3 that outlasts its lease costs a failover, not an outage of the cluster.
+**Outcome:** as in a full outage, the leader keeps serving until its lease ends, then stops serving and, 2 s later, steps down. Its followers no longer hear it, and about 1.5 s later one of them takes over through S3 and serves. An outage of the leader's path to S3 that outlasts its lease costs a failover, not an outage of the cluster.
 
 **Tested by:** `TestLeaderStepsDownWithoutObjectStorage`
 
@@ -132,29 +132,29 @@ A restart during the outage is also safe: with local data present, the node star
 
 **Scenario:** a follower cannot reach the leader or S3, but the leader can still reach S3 and the other followers.
 
-1. Follower has not heard the leader for 7 s (or exhausts `--follower-max-retries` reconnect attempts, if it never heard it).
-2. Follower reads the S3 lock. The leader noticed the silence through missed heartbeats and renews the lock every 2 s, so the follower finds it fresh and **does not promote**.
+1. Follower has not heard the leader for 1.5 s (or exhausts `--follower-max-retries` reconnect attempts, if it never heard it).
+2. Follower reads the S3 lock. The leader noticed the silence through missed heartbeats: within 750 ms it removed the follower from the in-sync list, and it renews the lock every 2 s. The follower finds itself unlisted and the lock fresh, and **does not promote**.
 3. Leader continues writing with the remaining nodes.
 4. When the partition heals, the follower reconnects and resyncs from the leader's ring buffer.
 
 **Result:** no data loss, no split-brain, no service interruption.
 
-**Tested by:** `TestNoTakeoverFromLiveLeader`, `TestLeaderHeartbeatNotBlockedByPendingWrites`
+**Tested by:** `TestNoTakeoverFromLiveLeader`, `TestLiveLeaderKeepsPriority`, `TestLeaderHeartbeatNotBlockedByPendingWrites`; Jepsen's `partition-leader-link` nemesis
 
 ---
 
 ### Leader partitioned from followers and S3
 
-1. The leader's lock renewals fail and it stops hearing its followers. Its lease falls back to 4 s after its last renewal, and it stops acknowledging writes and serving linearizable reads.
-2. 7 s after they last heard the leader, and once the lock has not been renewed for 6 s, followers race to write a new lock with `If-Match: <etag>`. Only one wins.
+1. The leader's lock renewals fail and it stops hearing its followers. Once its listed followers' promises run out, at most 1 s after it sent the last heartbeat they answered (with none listed, 4 s after its last renewal), it stops acknowledging writes and serving linearizable reads.
+2. 1.5 s after they last heard the leader, listed followers race to write a new lock with `If-Match: <etag>`. Only one wins. If none is listed, followers wait until they have not heard the leader for 7 s and the lock has not been renewed for 6 s.
 3. The new leader begins serving. By then the old leader has already stopped serving, and 2 s after its lease ended it steps down.
 4. The old leader's writes that were not acknowledged are dropped. A client retrying them gets an error, never a false success.
 
 The lease relies on clocks: any two nodes' clocks must differ by less than 2 s. NTP keeps them far closer.
 
-**Failover time:** ~7 s with default settings. ~0.3 s with graceful shutdown broadcast.
+**Failover time:** ~1.5 s with default settings, ~7 s with no follower listed. ~0.3 s with graceful shutdown broadcast.
 
-**Tested by:** `TestNetworkPartitionNoSplitBrain`, `TestFailoverTime`, `TestDeposedLeaderStopsServing`, `TestLeaderWithoutObjectStoreKeepsServing`, `TestTakeOverChecksTheRecordItReplaces`
+**Tested by:** `TestNetworkPartitionNoSplitBrain`, `TestListedFollowerTakesOverFast`, `TestFailoverTime`, `TestDeposedLeaderStopsServing`, `TestLeaderWithoutObjectStoreKeepsServing`, `TestTakeOverChecksTheRecordItReplaces`
 
 ---
 
@@ -218,10 +218,11 @@ T4_CHAOS_ROUNDS=100 go test -run TestChaos -timeout 600s
 |---|---|
 | Graceful leader shutdown (broadcast) | ~12 ms |
 | Graceful leader shutdown, follower missed the broadcast | next takeover attempt (the released lock carries no liveness to wait out) |
-| Crash failover (default settings) | ~7 s (7 s after followers last heard the leader) |
+| Crash failover (default settings) | ~1.5 s (1.5 s after a listed follower last heard the leader) |
+| Crash failover, no follower listed (`FollowerWaitMode` `none`, or followers of earlier releases) | ~7 s |
 | Follower reconnect after network heal | < 1 s |
 
-Tested by `TestFailoverTime`.
+Tested by `TestFailoverTime` (graceful) and `TestListedFollowerTakesOverFast` (crash). Each takeover records its time in `t4_failover_duration_seconds`.
 
 ---
 

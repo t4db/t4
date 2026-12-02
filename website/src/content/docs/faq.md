@@ -77,13 +77,13 @@ No. Start as many as you have. The first one to write `leader-lock` to S3 become
 
 ### What happens when the leader fails?
 
-A follower detects the leader failure when the WAL gRPC stream fails `FollowerMaxRetries` (default 5) consecutive times. It then:
+A follower notices within 1.5 s: the leader's heartbeats, every 250 ms, stop. It then:
 
-1. Checks the S3 lock's `LastSeenNano`. If it was written more than `LeaderLivenessTTL` (default 6 s) ago, the leader is considered dead.
+1. Reads the S3 lock. If the lock lists it as in sync, it may take over once its last promise to the leader (1 s) has run out. Otherwise it waits until it has not heard the leader for 7 s and the lock has not been renewed for 6 s.
 2. Attempts to acquire the lock with `If-Match: <etag>`. Only one candidate wins.
-3. The winner becomes the new leader, connects to the remaining followers, and resumes writes.
+3. The winner becomes the new leader, the remaining followers connect to it, and writes resume.
 
-Total failover time: ~10 s at default settings (`FollowerMaxRetries=5`, `FollowerRetryInterval=2s`).
+Total failover time: ~1.5 s at default settings; ~7 s when no follower is listed, as with `FollowerWaitMode` `none`.
 
 ### Can a follower serve reads while the leader is down?
 

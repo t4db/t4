@@ -172,12 +172,15 @@ t4 run \
   see it as immediately alive.
 - The leader streams WAL entries to all followers over the peer port (default 3380). Followers apply entries and serve
   local reads.
-- Leader and followers exchange heartbeats on the WAL stream every 500 ms; either side drops a stream it has not heard
-  from for 2 s.
-- A follower whose stream fails checks the lock once it has not heard the leader for 7 s, or after
-  `--follower-max-retries` consecutive stream failures if it never heard it. If it heard the leader until recently, it
-  may take over once it has not heard it for 7 s and the lock has not been renewed for 6 s; any other node waits until
-  the lock's validity has passed. The takeover uses `If-Match: <etag>` — only the candidate
+- Leader and followers exchange heartbeats on the WAL stream every 250 ms; either side drops a stream it has not heard
+  from for 2 s. With each answer a follower promises the leader not to take over for 1 s.
+- The lock lists the followers in sync: connected, promising and caught up with the fence. The leader removes one that
+  goes silent for 750 ms. With `--follower-wait-mode none` nobody is listed.
+- A follower whose stream fails checks the lock once it has not heard the leader for 1.5 s, or after
+  `--follower-max-retries` consecutive stream failures if it never heard it. If the lock lists it, it may take over
+  once its last promise has run out. If it is not listed but heard the leader until recently, it may take over once it
+  has not heard it for 7 s and the lock has not been renewed for 6 s; any other node waits until the lock's validity
+  has passed. The takeover uses `If-Match: <etag>` — only the candidate
   that read the same ETag wins the race, and the check is made on that same record.
 - The leader renews the lock by reading it **with its ETag** and — if still the owner — rewriting it with
   `If-Match: <etag>`. If the renewal is rejected (`ErrPreconditionFailed`), a new leader has taken over: the old leader
@@ -574,6 +577,7 @@ The dashboard contains eight sections:
 | `t4_wal_gc_segments_total`       | counter   | —             | WAL segments deleted from S3 after checkpointing                                                      |
 | `t4_checkpoints_total`           | counter   | —             | Checkpoints written to S3                                                                             |
 | `t4_elections_total`             | counter   | `outcome`     | Election attempts (`won`/`lost`)                                                                      |
+| `t4_failover_duration_seconds`   | histogram |               | Time from a follower last hearing the old leader to taking over                                       |
 | `t4_follower_resyncs_total`      | counter   | `reason`      | Full resync events triggered on followers (`behind_leader_start` / `ring_buffer_miss` / `stream_gap`) |
 | `t4_follower_lag_revisions`      | gauge     | `follower_id` | Revisions the follower is behind the leader (0 = fully caught up); absent when no followers connected |
 | `t4_auth_attempts_total`         | counter   | `result`      | Authentication attempts (`success` / `fail` / `locked`)                                               |
@@ -943,16 +947,17 @@ ACK across nodes is never lost even if all S3 state is gone.
 ### Network partitions (cluster mode)
 
 T4 uses S3 as the split-brain arbiter, and heartbeats to keep S3 traffic low. The leader renews the lock every 20 s
-while it hears every follower and every 2 s otherwise. A follower that lost the leader promotes only once it has not
-heard it for 7 s and the lock has not been renewed for 6 s, which a live leader prevents by renewing every 2 s as soon
-as it notices the silence. A leader that cannot renew stops serving before anyone may take over.
+while it hears every follower and every 2 s otherwise. A follower the lock lists promotes once it has not heard the
+leader for 1.5 s and its last promise has run out; a live leader removes a silent follower from the list within
+750 ms. Any other follower promotes only once it has not heard the leader for 7 s and the lock has not been renewed
+for 6 s, which a live leader prevents by renewing every 2 s as soon as it notices the silence. A leader that cannot renew stops serving before anyone may take over.
 
 **Follower partitioned from leader, leader can still reach S3:**
 
 1. Follower loses the peer stream; both sides notice within 2 s through missed heartbeats.
-2. Leader renews the lock at once and then every 2 s.
-3. Follower has not heard the leader for 7 s and reads the lock — renewed within 2 s → backs off,
-   **does not promote**.
+2. Leader removes the follower from the in-sync list within 750 ms, then renews the lock every 2 s.
+3. Follower has not heard the leader for 1.5 s and reads the lock — no longer listed, renewed within 2 s → backs
+   off, **does not promote**.
 4. Follower keeps retrying the peer connection; leader keeps writing.
 5. When the partition heals the follower reconnects and resyncs. **No split-brain. No data loss.**
 
@@ -963,10 +968,11 @@ renewal's validity ends (at most about a minute). When S3 is back, the next rene
 
 **Leader partitioned from S3 and from its followers:**
 
-1. Followers stop hearing the leader; the leader stops hearing them. Its lease falls back to 4 s after its last
-   renewal: it stops acknowledging writes and serving linearizable reads, and returns "no leader" errors instead.
-2. 7 s after they last heard it, and once the lock has not been renewed for 6 s, a follower attempts a conditional PUT
-   (`If-Match: <etag>`) on the lock — only one candidate wins this atomic race.
+1. Followers stop hearing the leader; the leader stops hearing them. Once its listed followers' promises run out
+   (within 1 s; with none listed, 4 s after its last renewal), it stops acknowledging writes and serving linearizable reads, and returns "no leader" errors instead.
+2. 1.5 s after they last heard it, listed followers attempt a conditional PUT (`If-Match: <etag>`) on the lock — only
+   one candidate wins this atomic race. With no follower listed, a follower waits 7 s and until the lock has not been
+   renewed for 6 s.
 3. New leader begins streaming WAL entries.
 4. Former leader keeps retrying; once it reaches S3 again it sees the new lock and steps down.
 5. The election fence keeps every node lacking an acknowledged write from taking over.

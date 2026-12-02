@@ -178,12 +178,15 @@ t4 run \
   see it as immediately alive.
 - The leader streams WAL entries to all followers over the peer port (default 3380). Followers apply entries and serve
   local reads.
-- Leader and followers exchange heartbeats on the WAL stream every 500 ms; either side drops a stream it has not heard
-  from for 2 s.
-- A follower whose stream fails checks the lock once it has not heard the leader for 7 s, or after
-  `--follower-max-retries` consecutive stream failures if it never heard it. If it heard the leader until recently, it
-  may take over once it has not heard it for 7 s and the lock has not been renewed for 6 s; any other node waits until
-  the lock's validity has passed. The takeover uses `If-Match: <etag>` — only the candidate
+- Leader and followers exchange heartbeats on the WAL stream every 250 ms; either side drops a stream it has not heard
+  from for 2 s. With each answer a follower promises the leader not to take over for 1 s.
+- The lock lists the followers in sync: connected, promising and caught up with the fence. The leader removes one that
+  goes silent for 750 ms. With `--follower-wait-mode none` nobody is listed.
+- A follower whose stream fails checks the lock once it has not heard the leader for 1.5 s, or after
+  `--follower-max-retries` consecutive stream failures if it never heard it. If the lock lists it, it may take over
+  once its last promise has run out. If it is not listed but heard the leader until recently, it may take over once it
+  has not heard it for 7 s and the lock has not been renewed for 6 s; any other node waits until the lock's validity
+  has passed. The takeover uses `If-Match: <etag>` — only the candidate
   that read the same ETag wins the race, and the check is made on that same record.
 - The leader renews the lock by reading it **with its ETag** and — if still the owner — rewriting it with
   `If-Match: <etag>`. If the renewal is rejected (`ErrPreconditionFailed`), a new leader has taken over: the old leader
@@ -617,6 +620,7 @@ The dashboard contains eight sections:
 | `t4_wal_gc_segments_total`       | counter   | —         | WAL segments deleted from S3 after checkpointing                                                      |
 | `t4_checkpoints_total`           | counter   | —         | Checkpoints written to S3                                                                             |
 | `t4_elections_total`             | counter   | `outcome` | Election attempts (`won`/`lost`)                                                                      |
+| `t4_failover_duration_seconds`   | histogram |           | Time from a follower last hearing the old leader to taking over                                       |
 | `t4_follower_resyncs_total`      | counter   | `reason`  | Full resync events triggered on followers (`behind_leader_start` / `ring_buffer_miss` / `stream_gap`) |
 | `t4_auth_attempts_total`         | counter   | `result`  | Authentication attempts (`success` / `fail` / `locked`)                                               |
 | `t4_watch_active`                | gauge     | —         | Currently active watch subscriptions                                                                  |
