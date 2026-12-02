@@ -212,6 +212,17 @@ jobs:
       - name: Test with etcd's robustness tests
         run: make test-robustness
 
+      - name: Upload failure reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: robustness-reports-${{ github.sha }}
+          path: |
+            .tmp/robustness/results/
+            .tmp/robustness/**/t4.log
+          retention-days: 30
+          if-no-files-found: ignore
+
   s3-cli-smoke:
     name: S3 CLI Smoke
     runs-on: ubuntu-latest
