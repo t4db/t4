@@ -118,8 +118,9 @@ const (
 
 	// evictAfter is how long a follower listed in the lock may go without
 	// promising before the leader unlists it. Until then the leader serves
-	// no reads once that follower's promise has run out.
-	evictAfter = 3 * heartbeatInterval
+	// no reads once that follower's promise has run out, so it is shorter
+	// than promiseTTL: a leader losing a follower need not pause.
+	evictAfter = promiseTTL * 3 / 4 // 750 ms
 )
 
 // leaseGrant is the result of the last successful lock write of this leader.
