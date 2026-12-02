@@ -392,15 +392,15 @@ func TestInSync(t *testing.T) {
 	if got := srv.InSync(time.Now(), nil, 5, evict); len(got) != 0 {
 		t.Fatalf("InSync with an unACKed sequence = %v, want none", got)
 	}
-	if !srv.PromisesHold(ids, time.Now()) || srv.PromisesHold([]string{"stranger"}, time.Now()) {
-		t.Fatal("PromisesHold wrong for a promising follower or a stranger")
+	if !srv.Promises(ids).Hold(time.Now()) || srv.Promises([]string{"stranger"}).Hold(time.Now()) {
+		t.Fatal("Hold wrong for a promising follower or a stranger")
 	}
 
 	proxy.stall()
 	promised := srv.Promised("follower-1")
 	ranOut := promised.Add(peer.PromiseTTL)
-	if srv.PromisesHold(ids, ranOut) {
-		t.Fatal("PromisesHold past the promise")
+	if srv.Promises(ids).Hold(ranOut) {
+		t.Fatal("Hold past the promise")
 	}
 	if got := srv.InSync(ranOut, ids, 0, evict); !slices.Equal(got, ids) {
 		t.Fatalf("listed follower dropped before evictAfter: %v", got)

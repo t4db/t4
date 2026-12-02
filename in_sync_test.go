@@ -104,8 +104,8 @@ func TestNoInSyncWithoutFollowerWaits(t *testing.T) {
 	if len(rec.InSync) != 0 {
 		t.Fatalf("wait mode none listed %v", rec.InSync)
 	}
-	if ids := leader.inSync.Load(); ids != nil {
-		t.Fatalf("wait mode none counts promises of %v", *ids)
+	if p := leader.inSync.Load(); p != nil {
+		t.Fatalf("wait mode none counts promises of %v", p.IDs())
 	}
 }
 

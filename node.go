@@ -358,7 +358,7 @@ type Node struct {
 	lockObjectStoreComplete atomic.Bool
 	// inSync is the followers whose promises the lease depends on: those
 	// the lock may list (see lease.go). Sorted; nil while none.
-	inSync atomic.Pointer[[]string]
+	inSync atomic.Pointer[peer.PromiseSet]
 
 	entriesSinceCheckpoint int64
 

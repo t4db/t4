@@ -180,10 +180,8 @@ func (n *Node) checkLease() error {
 	if !now.Before(n.leaseDeadline(now)) {
 		return fmt.Errorf("%w: leader lease expired; leadership cannot be confirmed", ErrNoLeader)
 	}
-	if ids := n.inSync.Load(); ids != nil {
-		if srv := n.leasePeers.Load(); srv != nil && !srv.PromisesHold(*ids, now) {
-			return fmt.Errorf("%w: a follower in sync stopped promising; leadership cannot be confirmed", ErrNoLeader)
-		}
+	if p := n.inSync.Load(); p != nil && !p.Hold(now) {
+		return fmt.Errorf("%w: a follower in sync stopped promising; leadership cannot be confirmed", ErrNoLeader)
 	}
 	return nil
 }
@@ -212,11 +210,11 @@ func (n *Node) wantInSync(now time.Time, listed []string) []string {
 func (n *Node) inSyncWriteStarting(ids []string) {
 	var cur []string
 	if p := n.inSync.Load(); p != nil {
-		cur = *p
+		cur = p.IDs()
 	}
 	u := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(cur), ids...))))
-	if len(u) > 0 {
-		n.inSync.Store(&u)
+	if !slices.Equal(u, cur) {
+		n.inSync.Store(n.leasePeers.Load().Promises(u))
 	}
 }
 
@@ -224,9 +222,9 @@ func (n *Node) inSyncWriteStarting(ids []string) {
 func (n *Node) inSyncWritten(ids []string) {
 	if len(ids) == 0 {
 		n.inSync.Store(nil)
-		return
+	} else if p := n.inSync.Load(); p == nil || !slices.Equal(p.IDs(), ids) {
+		n.inSync.Store(n.leasePeers.Load().Promises(ids))
 	}
-	n.inSync.Store(&ids)
 }
 
 // mayTakeOver decides, on the lock record a takeover would replace, whether
