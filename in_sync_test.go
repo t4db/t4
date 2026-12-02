@@ -249,8 +249,10 @@ func TestListedFollowerTakesOverFast(t *testing.T) {
 	}
 	took := time.Since(start)
 	t.Logf("%s took over %v after the leader died", next.cfg.NodeID, took.Round(time.Millisecond))
-	if took < takeoverAfter {
-		t.Fatalf("took over after %v, before takeoverAfter", took)
+	// The follower counts takeoverAfter from the last heartbeat it heard,
+	// which arrived up to an interval, plus delivery delay, before the stall.
+	if floor := takeoverAfter - 2*heartbeatInterval; took < floor {
+		t.Fatalf("took over after %v, before takeoverAfter less the last heartbeat's age (%v)", took, floor)
 	}
 	if took > takeoverAfter+2*time.Second {
 		t.Fatalf("took over after %v, want about takeoverAfter (%v)", took, takeoverAfter)
