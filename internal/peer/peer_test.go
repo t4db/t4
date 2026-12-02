@@ -560,3 +560,41 @@ func TestFollowRejectsUnknownOp(t *testing.T) {
 		t.Fatalf("FollowRequest.WALFormat: want %d, got %d", wal.WALFormatVersion, got)
 	}
 }
+
+// TestFollowConnectsSoonToALeaderNotYetServing covers a follower that lost an
+// election: it dials the winner before the winner's peer server is up, and
+// must not then wait a full retry interval to connect.
+func TestFollowConnectsSoonToALeaderNotYetServing(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := lis.Addr().String()
+	_ = lis.Close()
+
+	cli := peer.NewClient(addr, "follower-1", 5, nil, nil, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	go func() { _ = cli.Follow(ctx, 1, noopWAL, func([]wal.Entry) error { return nil }) }()
+
+	time.Sleep(300 * time.Millisecond) // the first attempts fail
+	srv := peer.NewServer(1000, 0, nil)
+	if lis, err = net.Listen("tcp", addr); err != nil {
+		t.Fatalf("listen again: %v", err)
+	}
+	s := grpc.NewServer(grpc.ForceServerCodec(peer.Codec{}))
+	peer.RegisterWalStreamServer(s, srv)
+	go func() { _ = s.Serve(lis) }()
+	defer s.Stop()
+
+	start := time.Now()
+	for srv.ConnectedFollowers() == 0 {
+		if time.Since(start) > 2*time.Second {
+			t.Fatal("follower did not connect within 2s of the leader serving")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("follower connected %v after the leader started serving, want under 1s", took.Round(time.Millisecond))
+	}
+}
