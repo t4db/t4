@@ -40,10 +40,11 @@ func (n *Node) followLoop(bgCtx context.Context) {
 		cli.SetLeaderGoneCheck(func(ctx context.Context) bool { return n.lockReleased(ctx, lock) })
 		cli.SetLastTermFn(func() uint64 { return n.flog.tail.Term })
 		cli.SetVisibleFn(n.onVisible)
-		// A follower that heard the leader may take over knownTakeoverDelay
-		// after it last did (see mayTakeOver); try then, not only once
+		// A follower that heard the leader may take over takeoverAfter after
+		// it last did if the lock lists it, and knownTakeoverDelay after
+		// otherwise (see mayTakeOver); try from the first, not only once
 		// FollowerMaxRetries reconnects have failed.
-		cli.SetTakeoverAfter(knownTakeoverDelay)
+		cli.SetTakeoverAfter(takeoverAfter)
 		err := cli.Follow(
 			bgCtx,
 			fromRev,
@@ -202,7 +203,7 @@ func (n *Node) attemptPromotion(bgCtx context.Context, lock *election.Lock, grac
 	var allow func(*election.LockRecord) bool
 	if !graceful {
 		allow = func(rec *election.LockRecord) bool {
-			return mayTakeOver(rec, heardTerm, heardAt, promised, time.Now())
+			return mayTakeOver(rec, n.cfg.NodeID, heardTerm, heardAt, promised, time.Now())
 		}
 	}
 	existing, err := lock.Read(ctx)

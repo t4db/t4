@@ -165,6 +165,10 @@ func TestMayTakeOver(t *testing.T) {
 		}
 	}
 	ago := func(d time.Duration) time.Time { return now.Add(-d) }
+	listed := func(rec *election.LockRecord) *election.LockRecord {
+		rec.InSync = []string{"another", "me"}
+		return rec
+	}
 	cases := []struct {
 		name      string
 		rec       *election.LockRecord
@@ -188,9 +192,15 @@ func TestMayTakeOver(t *testing.T) {
 		{"promise ran out, lock expired", record(3, 30*time.Second, 20*time.Second), 3, ago(8 * time.Second), ago(promiseTTL), true},
 		{"promised to an older term", record(4, 30*time.Second, 20*time.Second), 3, ago(500 * time.Millisecond), ago(500 * time.Millisecond), true},
 		{"promised, lock released", &election.LockRecord{Term: 3}, 3, ago(500 * time.Millisecond), ago(500 * time.Millisecond), true},
+		{"listed, silent for takeoverAfter, lock fresh", listed(record(3, time.Second, fastTTL)), 3, ago(takeoverAfter), ago(takeoverAfter), true},
+		{"listed, silent for less than takeoverAfter", listed(record(3, time.Second, fastTTL)), 3, ago(takeoverAfter - 100*time.Millisecond), ago(takeoverAfter - 100*time.Millisecond), false},
+		{"listed, heard by wall clock within takeoverAfter", listed(record(3, time.Second, fastTTL)), 3, ago(time.Second), ago(takeoverAfter), false},
+		{"listed, never promised", listed(record(3, time.Second, fastTTL)), 3, ago(takeoverAfter), time.Time{}, false},
+		{"listed by a later term", listed(record(4, time.Second, fastTTL)), 3, ago(takeoverAfter), ago(takeoverAfter), false},
+		{"not listed, silent for takeoverAfter, lock fresh", record(3, time.Second, fastTTL), 3, ago(takeoverAfter), ago(takeoverAfter), false},
 	}
 	for _, tc := range cases {
-		if got := mayTakeOver(tc.rec, tc.heardTerm, tc.heardAt, tc.promised, now); got != tc.want {
+		if got := mayTakeOver(tc.rec, "me", tc.heardTerm, tc.heardAt, tc.promised, now); got != tc.want {
 			t.Errorf("%s: mayTakeOver = %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -325,6 +335,14 @@ func TestLeaseTimingInvariants(t *testing.T) {
 		"a follower must stop counting itself as known before the leader forgets it")
 	check(knownTakeoverDelay < followerKnownWindow,
 		"a known follower must be able to take over while it is still known")
+	check(promiseTTL >= 3*heartbeatInterval,
+		"a late heartbeat must not let a promise run out")
+	check(takeoverAfter > promiseTTL,
+		"a listed follower must wait out its promise, with room for clock rates to differ")
+	check(evictAfter < takeoverAfter,
+		"a live leader must unlist a follower it lost before that follower may take over")
+	check(evictAfter < promiseTTL,
+		"a live leader should unlist a follower it lost before its reads stop")
 	for _, interval := range []time.Duration{minLeaderWatchInterval, 20 * time.Second, 5 * time.Minute, time.Hour} {
 		n := &Node{cfg: Config{LeaderWatchInterval: interval}}
 		check(interval < n.slowTTL()-leaseSafetyMargin,

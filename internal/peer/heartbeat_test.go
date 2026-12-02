@@ -384,7 +384,7 @@ func TestInSync(t *testing.T) {
 	for srv.Promised("follower-1").IsZero() {
 		time.Sleep(20 * time.Millisecond)
 	}
-	const evict = 3 * peer.HeartbeatInterval
+	const evict = 2 * peer.PromiseTTL // any window past the promise
 	ids := []string{"follower-1"}
 	if got := srv.InSync(time.Now(), nil, 0, evict); !slices.Equal(got, ids) {
 		t.Fatalf("InSync = %v, want %v", got, ids)
