@@ -7,6 +7,8 @@ WORKLOAD   := register
 # 'kill' tests crash-recovery correctness (WAL + S3 checkpoint replay).
 # 'partition-halves' and 'partition-s3' test leader election under network
 # partitions: the S3 lock plus the leader lease must prevent split brain.
+# 'pause-leader' and 'partition-leader-link' test fast takeover: a frozen
+# leader is replaced, a live one keeps leading.
 NEMESIS    := kill
 # Object store under test: s3 (RustFS) or gcs (fake-gcs-server). Only the
 # leader lock differs between them; see the store descriptor in db.clj.

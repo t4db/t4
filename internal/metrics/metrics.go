@@ -99,6 +99,10 @@ var (
 	// ElectionsTotal counts leader election attempts by outcome.
 	ElectionsTotal *prometheus.CounterVec
 
+	// FailoverDuration observes, on a follower that took over, how long it
+	// went from last hearing the previous leader to leading.
+	FailoverDuration prometheus.Histogram
+
 	// FollowerResyncsTotal counts follower restores triggered by falling out of
 	// the leader's streaming window or detecting a revision gap.
 	FollowerResyncsTotal *prometheus.CounterVec
@@ -296,6 +300,12 @@ func Register(reg prometheus.Registerer) {
 			Help: "Total leader election attempts by outcome (won/lost).",
 		}, []string{"outcome"})
 
+		FailoverDuration = prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "t4_failover_duration_seconds",
+			Help:    "Time from a follower last hearing the previous leader to taking over as leader.",
+			Buckets: []float64{0.25, 0.5, 1, 1.5, 2, 3, 5, 7.5, 10, 15, 30, 60},
+		})
+
 		FollowerResyncsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "t4_follower_resyncs_total",
 			Help: "Total follower resyncs by trigger reason.",
@@ -385,6 +395,7 @@ func Register(reg prometheus.Registerer) {
 			WALGCTotal,
 			CheckpointsTotal,
 			ElectionsTotal,
+			FailoverDuration,
 			FollowerResyncsTotal,
 			AuthAttemptsTotal,
 			FollowerLag,

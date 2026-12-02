@@ -21,6 +21,7 @@ func TestRegisterSetsGatherer(t *testing.T) {
 	ReadsTotal.WithLabelValues("get").Inc()
 	ReadErrors.WithLabelValues("get").Inc()
 	ReadDuration.WithLabelValues("get").Observe(0.0005)
+	FailoverDuration.Observe(1.5)
 
 	families, err := reg.Gather()
 	if err != nil {
@@ -34,6 +35,7 @@ func TestRegisterSetsGatherer(t *testing.T) {
 		"t4_reads_total":                    false,
 		"t4_read_errors_total":              false,
 		"t4_read_duration_seconds":          false,
+		"t4_failover_duration_seconds":      false,
 	}
 	for _, family := range families {
 		if _, ok := want[family.GetName()]; ok {

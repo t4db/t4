@@ -8,6 +8,7 @@
              [generator :as gen]
              [independent :as independent]
              [nemesis  :as nemesis]
+             [net      :as net]
              [tests    :as tests]]
             [jepsen.checker.timeline  :as timeline]
             [jepsen.os.debian         :as debian]
@@ -99,7 +100,47 @@
                  {:type :info :f :isolate-s3}
                  (gen/sleep 20)
                  {:type :info :f :heal-s3}])
-    :heal     {:type :info :f :heal-s3}}})
+    :heal     {:type :info :f :heal-s3}}
+
+   ;; Freezes the leader with SIGSTOP for 1-5 s, then resumes it. Pauses
+   ;; shorter than the takeover wait (1.5 s) must not cost it the lead;
+   ;; longer ones let a follower take over, and the old leader wakes up
+   ;; believing it still leads, which it must not act on.
+   :pause-leader
+   {:nemesis  (nemesis/node-start-stopper
+                (fn [test nodes] (or (db/leader test) (rand-nth nodes)))
+                db/pause!
+                db/resume!)
+    :gen      (gen/cycle
+                [(gen/sleep 10)
+                 {:type :info :f :start}
+                 (gen/once (fn [] (gen/sleep (+ 1 (rand-int 5)))))
+                 {:type :info :f :stop}])
+    :heal     {:type :info :f :stop}}
+
+   ;; Cuts the link between the leader and one follower, leaving both able to
+   ;; reach the object store and everyone else. The leader must drop the
+   ;; follower from the in-sync list and keep leading; the follower must not
+   ;; take over from a leader that is alive.
+   :partition-leader-link
+   {:nemesis  (reify nemesis/Nemesis
+                (setup! [this test] (net/heal! (:net test) test) this)
+                (invoke! [this test op]
+                  (case (:f op)
+                    :start (let [l (or (db/leader test) (rand-nth (:nodes test)))
+                                 f (rand-nth (remove #{l} (:nodes test)))]
+                             (info "cutting the link" l "<->" f)
+                             (net/drop-all! test {l #{f}, f #{l}})
+                             (assoc op :value [l f]))
+                    :stop  (do (net/heal! (:net test) test)
+                               (assoc op :value :healed))))
+                (teardown! [this test] (net/heal! (:net test) test)))
+    :gen      (gen/cycle
+                [(gen/sleep 10)
+                 {:type :info :f :start}
+                 (gen/sleep 20)
+                 {:type :info :f :stop}])
+    :heal     {:type :info :f :stop}}})
 
 ;; ── Workloads ─────────────────────────────────────────────────────────────────
 
@@ -254,7 +295,7 @@
     :default :register
     :parse-fn keyword]
    [nil "--nemesis NAME"
-    "Nemesis: none | partition-halves | kill | partition-s3 (default: kill)"
+    "Nemesis: none | partition-halves | kill | partition-s3 | pause-leader | partition-leader-link (default: partition-halves)"
     :default :partition-halves
     :parse-fn keyword]])
 

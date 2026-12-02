@@ -138,6 +138,34 @@
   [test node]
   (c/su (cu/stop-daemon! binary pid-file)))
 
+(defn pause!
+  "Freezes t4 with SIGSTOP: to its peers it looks dead, yet it resumes with
+  the state it had, including the belief that it still leads."
+  [test node]
+  (c/su (c/exec :bash :-c (str "kill -STOP $(cat " pid-file ")"))))
+
+(defn resume!
+  "Resumes a paused t4. If it was replaced meanwhile, it exits on waking,
+  having found the lock superseded; start it again as a follower, as a
+  supervisor would."
+  [test node]
+  (c/su (c/exec :bash :-c (str "kill -CONT $(cat " pid-file ")")))
+  (Thread/sleep 3000)
+  (start! test node))
+
+(defn leader
+  "The node that says it leads, or nil. A paused or unreachable node counts
+  as not leading."
+  [test]
+  (->> (c/on-nodes test
+         (fn [_ _]
+           (try (c/exec :curl :-sf :-m "2"
+                        (str "http://localhost:" metrics-port "/healthz/leader"))
+                true
+                (catch Exception _ false))))
+       (filter val)
+       ffirst))
+
 (defn wipe-store!
   "Removes every object in the shared bucket. Called once (from the first node
   only) to avoid concurrent delete races."

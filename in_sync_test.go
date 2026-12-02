@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/t4db/t4/internal/election"
+	"github.com/t4db/t4/internal/metrics"
 	"github.com/t4db/t4/pkg/object"
 )
 
@@ -232,6 +233,7 @@ func TestListedFollowerTakesOverFast(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	failovers := failoverCount(t)
 	proxies[idx].stall()
 	stores[idx].down.Store(true)
 	start := time.Now()
@@ -263,6 +265,28 @@ func TestListedFollowerTakesOverFast(t *testing.T) {
 	if kv, err := next.Get("/last"); err != nil || kv == nil || string(kv.Value) != "acked" {
 		t.Fatalf("new leader lacks the acknowledged write: %+v %v", kv, err)
 	}
+	// Observed once becomeLeader returns, which can be after IsLeader.
+	deadline := time.Now().Add(5 * time.Second)
+	for failoverCount(t) == failovers {
+		if time.Now().After(deadline) {
+			t.Fatal("t4_failover_duration_seconds not observed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func failoverCount(t *testing.T) uint64 {
+	t.Helper()
+	families, err := metrics.Gatherer().Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range families {
+		if f.GetName() == "t4_failover_duration_seconds" {
+			return f.GetMetric()[0].GetHistogram().GetSampleCount()
+		}
+	}
+	return 0
 }
 
 // downStore is one node's view of a shared store; while down it fails every

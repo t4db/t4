@@ -314,6 +314,9 @@ func (n *Node) attemptPromotion(bgCtx context.Context, lock *election.Lock, grac
 			n.log.Errorf("t4: promotion failed: %v", err)
 			return nil, false
 		}
+		if existing != nil && existing.Term == heardTerm && !heardAt.IsZero() {
+			metrics.FailoverDuration.Observe(time.Since(heardAt).Seconds())
+		}
 		// Start write-processing loops immediately so that client writes are
 		// not blocked while we reconcile SSTs below.
 		n.bgWg.Add(1)
