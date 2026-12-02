@@ -21,9 +21,10 @@ import (
 	"github.com/t4db/t4/pkg/object"
 )
 
-// blockingStore delays object-store Puts like a slow remote object store and
-// signals when the first checkpoint object starts uploading, so a test can
-// observe the system while a checkpoint upload is still in flight. WAL and SST
+// blockingStore delays object-store Puts like a slow remote object store,
+// signals when the first checkpoint object starts uploading and holds
+// checkpoint objects until release is closed, so a test can observe the system
+// while a checkpoint upload is still in flight. WAL and SST
 // uploads don't count: the WAL seal and Pebble flush queue them while the
 // checkpoint still holds the write fence. WAL uploads aren't delayed: a leader
 // without followers uploads WAL synchronously, so a write may wait for the
@@ -32,6 +33,7 @@ type blockingStore struct {
 	object.Store
 	delay    time.Duration
 	firstPut chan struct{}
+	release  chan struct{}
 	once     sync.Once
 	mu       sync.Mutex
 	putKeys  []string
@@ -54,6 +56,13 @@ func (s *blockingStore) Put(ctx context.Context, key string, r io.Reader) error 
 			return ctx.Err()
 		}
 	}
+	if strings.HasPrefix(key, "checkpoint/") {
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	err := s.Store.Put(ctx, key, r)
 	s.mu.Lock()
 	s.trace = append(s.trace, fmt.Sprintf("put %-60q start=%dms end=%dms", key, start.Milliseconds(), time.Since(s.t0).Milliseconds()))
@@ -64,13 +73,16 @@ func (s *blockingStore) Put(ctx context.Context, key string, r io.Reader) error 
 // TestCheckpointUploadDoesNotBlockWrites pins the fixed write-fence scope: the
 // store copy, WAL seal and Pebble flush happen under fenceMu, but the
 // object-store upload runs with the fence released. A write admitted while the
-// upload is still running must complete quickly (previously it waited for
-// every checkpoint PUT: the ~500ms-per-15min write p99 tail).
+// upload is still running must complete before the upload does (previously it
+// waited for every checkpoint PUT: the ~500ms-per-15min write p99 tail). The
+// store holds the upload until the write returns, so the test doesn't depend
+// on how fast the runner is.
 func TestCheckpointUploadDoesNotBlockWrites(t *testing.T) {
 	store := &blockingStore{
 		Store:    object.NewMem(),
 		delay:    300 * time.Millisecond,
 		firstPut: make(chan struct{}),
+		release:  make(chan struct{}),
 		t0:       time.Now(),
 	}
 	// Async WAL upload, as in production (default is sync for safety, which
@@ -102,24 +114,32 @@ func TestCheckpointUploadDoesNotBlockWrites(t *testing.T) {
 
 	// Wait until the checkpoint reaches its first object-store PUT, then write:
 	// with the fence released before the upload, this Put only waits on local
-	// WAL + Pebble.
+	// WAL + Pebble, so it returns while the upload is still held.
 	select {
 	case <-store.firstPut:
 	case <-time.After(5 * time.Second):
+		close(store.release)
 		t.Fatal("checkpoint did not start uploading within 5s")
 	}
-	start := time.Now()
-	if _, err := n.Put(ctx, "k2", []byte("v2"), 0); err != nil {
-		t.Fatalf("Put k2 during checkpoint upload: %v", err)
-	}
-	if d := time.Since(start); d > 250*time.Millisecond {
+	putErr := make(chan error, 1)
+	go func() {
+		_, err := n.Put(ctx, "k2", []byte("v2"), 0)
+		putErr <- err
+	}()
+	select {
+	case err := <-putErr:
+		if err != nil {
+			t.Errorf("Put k2 during checkpoint upload: %v", err)
+		}
+	case <-time.After(5 * time.Second):
 		store.mu.Lock()
-		t.Errorf("Put blocked by checkpoint upload: took %v", d)
+		t.Errorf("Put blocked by checkpoint upload")
 		for _, line := range store.trace {
 			t.Log(line)
 		}
 		store.mu.Unlock()
 	}
+	close(store.release)
 
 	<-cpDone
 	store.mu.Lock()
