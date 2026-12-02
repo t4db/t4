@@ -108,12 +108,14 @@ func (s *Store) presenceFromHist(prefix, fromKey string, rev int64) (map[string]
 }
 
 func (s *Store) countAtFromHist(prefix, fromKey string, rev int64) (int64, error) {
+	// Snapshot before reading the ring, as the other pinned reads do: the
+	// ring then holds every change the snapshot can (see commitBatch).
+	snap := s.db.NewSnapshot()
+	defer func() { _ = snap.Close() }()
 	present, err := s.presenceFromHist(prefix, fromKey, rev)
 	if err != nil {
 		return 0, err
 	}
-	snap := s.db.NewSnapshot()
-	defer func() { _ = snap.Close() }()
 	return countFromPresence(snap, prefix, fromKey, present)
 }
 
