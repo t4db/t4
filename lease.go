@@ -1,6 +1,7 @@
 package t4
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -44,8 +45,14 @@ import (
 // Inputs.
 const (
 	// heartbeatInterval is how often leader and followers exchange
-	// heartbeats on the WAL stream.
+	// heartbeats on the WAL stream: the default and the longest
+	// Config.HeartbeatInterval. Below, promiseTTL, takeoverAfter and
+	// evictAfter are its values at this interval; a shorter one scales them
+	// (promiseTTLOf and the like).
 	heartbeatInterval = peer.HeartbeatInterval // 250 ms
+
+	// minHeartbeatInterval is the shortest Config.HeartbeatInterval.
+	minHeartbeatInterval = 50 * time.Millisecond
 
 	// leaseSafetyMargin is the largest clock offset between two nodes the
 	// lease tolerates.
@@ -123,9 +130,6 @@ const (
 	// fenceTimeout bounds how long a write waits for the fence to move.
 	fenceTimeout = 10 * time.Second
 
-	// leaderCheckInterval is how often the leader re-evaluates its mode.
-	leaderCheckInterval = 250 * time.Millisecond
-
 	// evictAfter is how long a follower listed in the lock may go without
 	// promising before the leader unlists it. Until then the leader serves
 	// no reads once that follower's promise has run out, so it is shorter
@@ -134,6 +138,19 @@ const (
 	// itself unlisted when it tries to take over, and fails.
 	evictAfter = 3 * heartbeatInterval // 750 ms
 )
+
+// The timings that scale with the heartbeat interval hb. A leader goes by its
+// own Config.HeartbeatInterval; a follower deciding a takeover goes by the
+// one its leader recorded in the lock (heartbeatOf), since the leader's lease
+// counts on promises lasting as long as the leader thinks.
+func promiseTTLOf(hb time.Duration) time.Duration    { return peer.PromiseTTLOf(hb) }
+func takeoverAfterOf(hb time.Duration) time.Duration { return promiseTTLOf(hb) * 3 / 2 }
+func evictAfterOf(hb time.Duration) time.Duration    { return 3 * hb }
+
+// heartbeatOf returns the heartbeat interval of the leader that wrote rec.
+func heartbeatOf(rec *election.LockRecord) time.Duration {
+	return cmp.Or(time.Duration(rec.HeartbeatNano), heartbeatInterval)
+}
 
 // leaseGrant is the result of the last successful lock write of this leader.
 type leaseGrant struct {
@@ -215,7 +232,7 @@ func (n *Node) wantInSync(now time.Time, listed []string) []string {
 	if srv == nil || n.cfg.FollowerWaitMode == FollowerWaitNone {
 		return nil
 	}
-	return srv.InSync(now, listed, n.fenceSeq.Load(), evictAfter)
+	return srv.InSync(now, listed, n.fenceSeq.Load(), evictAfterOf(n.cfg.HeartbeatInterval))
 }
 
 // inSyncWriteStarting records that a lock write listing ids is about to be
@@ -252,7 +269,8 @@ func mayTakeOver(rec *election.LockRecord, self string, heardTerm uint64, heardA
 	if heardTerm != rec.Term {
 		heardTerm, promised = 0, time.Time{}
 	}
-	if now.Before(promised.Add(promiseTTL)) {
+	hb := heartbeatOf(rec)
+	if now.Before(promised.Add(promiseTTLOf(hb))) {
 		return false
 	}
 	// The leader's lease depends on the promise of every follower the lock
@@ -261,7 +279,7 @@ func mayTakeOver(rec *election.LockRecord, self string, heardTerm uint64, heardA
 	// the rules below. promised is on the monotonic clock; heardAt is not,
 	// and only makes the rule stricter.
 	if !promised.IsZero() && slices.Contains(rec.InSync, self) &&
-		now.Sub(promised) >= takeoverAfter && now.Sub(heardAt) >= takeoverAfter {
+		now.Sub(promised) >= takeoverAfterOf(hb) && now.Sub(heardAt) >= takeoverAfterOf(hb) {
 		return true
 	}
 	known := heardTerm != 0 && heardTerm == rec.Term && now.Sub(heardAt) < followerKnownWindow

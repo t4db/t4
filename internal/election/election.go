@@ -65,6 +65,10 @@ type LockRecord struct {
 	// (docs/design/fast-takeover.md). Earlier releases drop it when they
 	// write the lock, which unlists everyone.
 	InSync []string `json:"in_sync,omitempty"`
+	// HeartbeatNano is the leader's heartbeat interval, which sets how long
+	// the promises of InSync last: a follower decides a takeover by it, not
+	// by its own setting. 0 in records of earlier releases, which use 250 ms.
+	HeartbeatNano int64 `json:"heartbeat_nano,omitempty"`
 }
 
 // Fence is a committed state the lock fences candidates against: a candidate
@@ -139,7 +143,13 @@ type Lock struct {
 	advertiseAddr string
 	// conditional is non-nil when the store supports atomic conditional writes.
 	conditional object.ConditionalStore
+	// heartbeat is recorded in every lock this node writes as leader.
+	heartbeat time.Duration
 }
+
+// SetHeartbeatInterval sets the heartbeat interval this node's lock records
+// carry (LockRecord.HeartbeatNano).
+func (l *Lock) SetHeartbeatInterval(d time.Duration) { l.heartbeat = d }
 
 // NewLock creates a Lock.
 // advertiseAddr is the address followers use to reach this node's peer stream.
@@ -346,6 +356,7 @@ func (l *Lock) writeAtomic(ctx context.Context, newTerm uint64, fence Fence, obs
 		CommittedRev:  fence.Rev,
 		CommittedSeq:  fence.Seq,
 		CommittedTerm: fence.Term,
+		HeartbeatNano: int64(l.heartbeat),
 	}
 	rec.stamp(time.Now(), FastTTL)
 	b, err := json.Marshal(rec)
@@ -420,6 +431,7 @@ func (l *Lock) Renew(ctx context.Context, term uint64, leaderAddr, etag string, 
 		CommittedTerm:       fence.Term,
 		ObjectStoreComplete: objectStoreComplete,
 		InSync:              inSync,
+		HeartbeatNano:       int64(l.heartbeat),
 	}
 	rec.stamp(start, ttl)
 	if l.conditional == nil || etag == "" {

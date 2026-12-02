@@ -246,6 +246,14 @@ type Config struct {
 	// seconds regardless. Minimum 2 seconds. Default: 20 seconds.
 	LeaderWatchInterval time.Duration
 
+	// HeartbeatInterval is how often leader and followers exchange heartbeats.
+	// A leader that dies is taken over by a follower 6 heartbeats after that
+	// follower last heard it (1.5 s at the default); shorter means faster
+	// failover, and a pause or network hiccup that long a spurious one. The
+	// leader's value decides, so set the same on every node. Between 50 ms and
+	// 250 ms: nodes of earlier releases assume 250 ms. Default: 250 ms.
+	HeartbeatInterval time.Duration
+
 	// FollowerMaxRetries is the number of consecutive stream failures a follower
 	// that never heard the leader's heartbeats tolerates before attempting a
 	// TakeOver election. One that heard them attempts it once it has not heard
@@ -394,6 +402,9 @@ func (c *Config) setDefaults() {
 	}
 	if c.LeaderWatchInterval == 0 {
 		c.LeaderWatchInterval = 20 * time.Second
+	}
+	if c.HeartbeatInterval == 0 {
+		c.HeartbeatInterval = heartbeatInterval
 	}
 	if c.FollowerMaxRetries == 0 {
 		c.FollowerMaxRetries = 5

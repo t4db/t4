@@ -191,8 +191,15 @@ func TestNoReadPastAListedFollowersPromise(t *testing.T) {
 // TestListedFollowerTakesOverFast: when the leader dies (here: it loses its
 // followers and object storage at once), a listed follower takes over about
 // takeoverAfter after it last heard it, not knownTakeoverDelay, and holds
-// every write the leader acknowledged.
+// every write the leader acknowledged. With a shorter HeartbeatInterval it
+// takes over sooner than the default interval allows at all.
 func TestListedFollowerTakesOverFast(t *testing.T) {
+	for _, hb := range []time.Duration{heartbeatInterval, 100 * time.Millisecond} {
+		t.Run(hb.String(), func(t *testing.T) { testListedFollowerTakesOverFast(t, hb) })
+	}
+}
+
+func testListedFollowerTakesOverFast(t *testing.T, hb time.Duration) {
 	shared := object.NewMem()
 	nodes := make([]*Node, 3)
 	stores := make([]*downStore, 3)
@@ -207,6 +214,7 @@ func TestListedFollowerTakesOverFast(t *testing.T) {
 			NodeID:            fmt.Sprintf("fast-node-%d", i),
 			PeerListenAddr:    listen,
 			AdvertisePeerAddr: proxies[i].Addr(),
+			HeartbeatInterval: hb,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -253,11 +261,14 @@ func TestListedFollowerTakesOverFast(t *testing.T) {
 	t.Logf("%s took over %v after the leader died", next.cfg.NodeID, took.Round(time.Millisecond))
 	// The follower counts takeoverAfter from the last heartbeat it heard,
 	// which arrived up to an interval, plus delivery delay, before the stall.
-	if floor := takeoverAfter - 2*heartbeatInterval; took < floor {
+	if floor := takeoverAfterOf(hb) - 2*hb; took < floor {
 		t.Fatalf("took over after %v, before takeoverAfter less the last heartbeat's age (%v)", took, floor)
 	}
-	if took > takeoverAfter+2*time.Second {
-		t.Fatalf("took over after %v, want about takeoverAfter (%v)", took, takeoverAfter)
+	if took > takeoverAfterOf(hb)+2*time.Second {
+		t.Fatalf("took over after %v, want about takeoverAfter (%v)", took, takeoverAfterOf(hb))
+	}
+	if defaultFloor := takeoverAfter - 2*heartbeatInterval; hb < heartbeatInterval && took >= defaultFloor {
+		t.Fatalf("took over after %v, no sooner than the default interval allows (%v): the follower did not go by the leader's interval", took, defaultFloor)
 	}
 	if err := next.WaitForRevision(ctx, rev); err != nil {
 		t.Fatal(err)
