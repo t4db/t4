@@ -419,6 +419,9 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 	var ackedSeq atomic.Int64
 	ackedSeq.Store(fromRev - 1)
 	var stamp atomic.Pointer[heartbeatStamp] // latest stamped heartbeat on this stream
+	// answerC asks for an ACK at once: a stamped heartbeat is answered when
+	// it arrives, so the promise the leader holds is as fresh as it can be.
+	answerC := make(chan struct{}, 1)
 	sendAck := func(seq int64) error {
 		sendMu.Lock()
 		defer sendMu.Unlock()
@@ -439,6 +442,10 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 				if heard == 0 || time.Since(time.Unix(0, heard)) >= HeartbeatTimeout {
 					continue
 				}
+				if err := sendAck(ackedSeq.Load()); err != nil {
+					return
+				}
+			case <-answerC:
 				if err := sendAck(ackedSeq.Load()); err != nil {
 					return
 				}
@@ -468,6 +475,10 @@ func (c *Client) followOnce(ctx context.Context, fromRev int64, walFn func([]wal
 				c.heardNano.Store(now.UnixNano())
 				if msg.Sent > 0 {
 					stamp.Store(&heartbeatStamp{sent: msg.Sent, at: now})
+					select {
+					case answerC <- struct{}{}:
+					default:
+					}
 				}
 				if msg.UploadedSeq > 0 {
 					c.uploadedSeq.Store(msg.UploadedSeq)

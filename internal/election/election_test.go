@@ -254,14 +254,14 @@ func TestLockRecordsFenceAndFlag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Renew(ctx, rec.Term, "addr1", etag, Fence{Rev: 5, Seq: 7, Term: 2}, true, time.Now(), FastTTL); err != nil {
+	if err := l.Renew(ctx, rec.Term, "addr1", etag, Fence{Rev: 5, Seq: 7, Term: 2}, true, []string{"node-2"}, time.Now(), FastTTL); err != nil {
 		t.Fatal(err)
 	}
 	got, err := l.Read(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !got.ObjectStoreComplete || got.Fence() != (Fence{Rev: 5, Seq: 7, Term: 2}) {
+	if !got.ObjectStoreComplete || got.Fence() != (Fence{Rev: 5, Seq: 7, Term: 2}) || len(got.InSync) != 1 || got.InSync[0] != "node-2" {
 		t.Fatalf("renewed record = %+v", got)
 	}
 

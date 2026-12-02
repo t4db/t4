@@ -60,6 +60,11 @@ type LockRecord struct {
 	// leader acknowledged, so that a candidate may catch up from it past the
 	// fence (docs/design/takeover-fence.md).
 	ObjectStoreComplete bool `json:"object_store_complete,omitempty"`
+	// InSync lists the followers that promise this leader not to take over
+	// (see peer.PromiseTTL); the leader's lease depends on their promises
+	// (docs/design/fast-takeover.md). Earlier releases drop it when they
+	// write the lock, which unlists everyone.
+	InSync []string `json:"in_sync,omitempty"`
 }
 
 // Fence is a committed state the lock fences candidates against: a candidate
@@ -400,11 +405,12 @@ func (l *Lock) write(ctx context.Context, rec *LockRecord) error {
 
 // Renew rewrites the lock of the leader holding term, recording a renewal
 // that started at start and stays valid for ttl, fence as the election fence,
-// and whether object storage holds every write it acknowledged. The write is conditional on etag, the ETag of the caller's
+// whether object storage holds every write it acknowledged, and the followers
+// in sync with it. The write is conditional on etag, the ETag of the caller's
 // preceding read, so that it fails with object.ErrPreconditionFailed
 // (returned unwrapped) if another node wrote the lock in between. Without
 // conditional writes (etag == "" or no ConditionalStore) it is unconditional.
-func (l *Lock) Renew(ctx context.Context, term uint64, leaderAddr, etag string, fence Fence, objectStoreComplete bool, start time.Time, ttl time.Duration) error {
+func (l *Lock) Renew(ctx context.Context, term uint64, leaderAddr, etag string, fence Fence, objectStoreComplete bool, inSync []string, start time.Time, ttl time.Duration) error {
 	rec := &LockRecord{
 		NodeID:              l.nodeID,
 		Term:                term,
@@ -413,6 +419,7 @@ func (l *Lock) Renew(ctx context.Context, term uint64, leaderAddr, etag string, 
 		CommittedSeq:        fence.Seq,
 		CommittedTerm:       fence.Term,
 		ObjectStoreComplete: objectStoreComplete,
+		InSync:              inSync,
 	}
 	rec.stamp(start, ttl)
 	if l.conditional == nil || etag == "" {

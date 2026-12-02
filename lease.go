@@ -3,6 +3,7 @@ package t4
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -114,6 +115,12 @@ const (
 
 	// leaderCheckInterval is how often the leader re-evaluates its mode.
 	leaderCheckInterval = 250 * time.Millisecond
+
+	// evictAfter is how long a follower listed in the lock may go without
+	// promising before the leader unlists it. Until then the leader serves
+	// no reads once that follower's promise has run out, so it is shorter
+	// than promiseTTL: a leader losing a follower need not pause.
+	evictAfter = promiseTTL * 3 / 4 // 750 ms
 )
 
 // leaseGrant is the result of the last successful lock write of this leader.
@@ -174,7 +181,51 @@ func (n *Node) checkLease() error {
 	if !now.Before(n.leaseDeadline(now)) {
 		return fmt.Errorf("%w: leader lease expired; leadership cannot be confirmed", ErrNoLeader)
 	}
+	if p := n.inSync.Load(); p != nil && !p.Hold(now) {
+		return fmt.Errorf("%w: a follower in sync stopped promising; leadership cannot be confirmed", ErrNoLeader)
+	}
 	return nil
+}
+
+// ── In-sync followers ────────────────────────────────────────────────────────
+//
+// The lock lists the followers that promise this leader not to take over
+// (docs/design/fast-takeover.md), and the lease depends on their promises. A
+// lock write may land though it reports an error, so a follower counts from
+// any attempt to list it, and stops counting only once a write that leaves
+// it out has succeeded.
+
+// wantInSync returns the followers the next lock write should list.
+func (n *Node) wantInSync(now time.Time, listed []string) []string {
+	srv := n.leasePeers.Load()
+	// Without follower waits there is no fence to keep a listed follower
+	// from taking over without writes the leader acknowledged.
+	if srv == nil || n.cfg.FollowerWaitMode == FollowerWaitNone {
+		return nil
+	}
+	return srv.InSync(now, listed, n.fenceSeq.Load(), evictAfter)
+}
+
+// inSyncWriteStarting records that a lock write listing ids is about to be
+// attempted.
+func (n *Node) inSyncWriteStarting(ids []string) {
+	var cur []string
+	if p := n.inSync.Load(); p != nil {
+		cur = p.IDs()
+	}
+	u := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(cur), ids...))))
+	if !slices.Equal(u, cur) {
+		n.inSync.Store(n.leasePeers.Load().Promises(u))
+	}
+}
+
+// inSyncWritten records that a lock write listing ids succeeded.
+func (n *Node) inSyncWritten(ids []string) {
+	if len(ids) == 0 {
+		n.inSync.Store(nil)
+	} else if p := n.inSync.Load(); p == nil || !slices.Equal(p.IDs(), ids) {
+		n.inSync.Store(n.leasePeers.Load().Promises(ids))
+	}
 }
 
 // mayTakeOver decides, on the lock record a takeover would replace, whether

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -63,9 +64,11 @@ type member struct {
 	baseSeq    int64     // the follower had every entry up to this when its stream opened
 	lastAck    int64     // highest sequence ACKed, kept after the stream ends
 	visible    bool      // the current stream receives Visible messages
-	// promised is when this leader sent the latest heartbeat the follower
-	// promised on (see PromiseTTL); zero if none on the current stream.
-	promised time.Time
+	// promised is the Sent stamp of the latest heartbeat the follower
+	// promised on (see PromiseTTL); zero if none. It is kept across the
+	// follower's streams, as the promise is the node's, and is atomic so
+	// that PromiseSet reads it without the server lock.
+	promised *atomic.Int64
 }
 
 type WaitMode string
@@ -270,16 +273,87 @@ func (s *Server) heartbeat(term uint64, stamped bool) *WalEntryMsg {
 }
 
 // Promised returns when this leader sent the latest heartbeat that follower
-// id promised on, or the zero time if it has not promised on its current
-// stream. The promise holds until PromiseTTL after that: the follower counts
-// from when it received the heartbeat, which is later.
+// id promised on, or the zero time if it never promised. The promise holds
+// until PromiseTTL after that: the follower counts from when it received the
+// heartbeat, which is later.
 func (s *Server) Promised(id string) time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if m := s.members[id]; m != nil {
-		return m.promised
+	if m := s.members[id]; m != nil && m.promised != nil {
+		return s.sentAt(m.promised.Load())
 	}
 	return time.Time{}
+}
+
+// sentAt turns a Sent stamp into the time it was sent; zero stays zero.
+func (s *Server) sentAt(stamp int64) time.Time {
+	if stamp == 0 {
+		return time.Time{}
+	}
+	return s.epoch.Add(time.Duration(stamp - 1))
+}
+
+// PromiseSet is a set of followers whose promises a leader's lease depends
+// on. Hold reads their promises without taking the server lock, as it runs
+// on every acknowledged write and linearizable read.
+type PromiseSet struct {
+	srv    *Server
+	ids    []string
+	stamps []*atomic.Int64
+}
+
+// Promises returns the PromiseSet of ids. A follower this server does not
+// know never holds.
+func (s *Server) Promises(ids []string) *PromiseSet {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := &PromiseSet{srv: s, ids: ids, stamps: make([]*atomic.Int64, len(ids))}
+	for i, id := range ids {
+		if m := s.members[id]; m != nil && m.promised != nil {
+			p.stamps[i] = m.promised
+		} else {
+			p.stamps[i] = new(atomic.Int64)
+		}
+	}
+	return p
+}
+
+// IDs returns the followers in p.
+func (p *PromiseSet) IDs() []string { return p.ids }
+
+// Hold reports whether every follower in p has a promise running at now.
+func (p *PromiseSet) Hold(now time.Time) bool {
+	for _, st := range p.stamps {
+		v := st.Load()
+		if v == 0 || !now.Before(p.srv.sentAt(v).Add(PromiseTTL)) {
+			return false
+		}
+	}
+	return true
+}
+
+// InSync returns, sorted, the followers that may be listed as in sync with
+// this leader at now. A follower in listed stays while its latest promise is
+// younger than evictAfter. Any other joins once it is connected, has a
+// promise running and has ACKed seq: listing it costs a lock write, so it
+// should be caught up.
+func (s *Server) InSync(now time.Time, listed []string, seq int64, evictAfter time.Duration) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ids []string
+	for id, m := range s.members {
+		if m.promised == nil || m.promised.Load() == 0 {
+			continue
+		}
+		age := now.Sub(s.sentAt(m.promised.Load()))
+		keep := slices.Contains(listed, id) && age < evictAfter
+		join := m.connected && age < PromiseTTL && s.followerAckRevs[id] >= seq
+		if keep || join {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 // SetTerm records the leader's term, which heartbeats carry.
@@ -594,7 +668,10 @@ func (s *Server) Follow(req *FollowRequest, stream WalStream_FollowServer) error
 		m = &member{}
 		s.members[req.NodeID] = m
 	}
-	*m = member{connected: true, heartbeats: req.Heartbeats, baseSeq: req.FromRevision - 1, lastAck: m.lastAck, visible: req.Visible}
+	if m.promised == nil {
+		m.promised = new(atomic.Int64)
+	}
+	*m = member{connected: true, heartbeats: req.Heartbeats, baseSeq: req.FromRevision - 1, lastAck: m.lastAck, visible: req.Visible, promised: m.promised}
 	term, visible := s.term, s.visibleSeq
 	var maxSent int64
 	if len(snapshot) > 0 {
@@ -667,10 +744,8 @@ func (s *Server) Follow(req *FollowRequest, stream WalStream_FollowServer) error
 			}
 			m.lastHeard = now
 			// A stamp from the future is not one this leader sent.
-			if p := ack.Promise; req.Promises && p > 0 && p <= int64(now.Sub(s.epoch))+1 {
-				if at := s.epoch.Add(time.Duration(p - 1)); at.After(m.promised) {
-					m.promised = at
-				}
+			if p := ack.Promise; req.Promises && p > 0 && p <= int64(now.Sub(s.epoch))+1 && p > m.promised.Load() {
+				m.promised.Store(p) // under s.mu, so no other stream races it
 			}
 			if ack.Revision > s.followerAckRevs[req.NodeID] {
 				s.followerAckRevs[req.NodeID] = ack.Revision
