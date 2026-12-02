@@ -301,6 +301,54 @@ func TestReadAtHistoryConcurrentApply(t *testing.T) {
 	<-done
 }
 
+// TestCountAtHistoryConcurrentApply: a count pinned at CurrentRevision while
+// a writer creates keys must not count a key created after the pin, as a ring
+// read before the snapshot did.
+func TestCountAtHistoryConcurrentApply(t *testing.T) {
+	s := openMem(t)
+	s.SetHistoryRingSize(1 << 16)
+	apply(t, s, createEntry(1, "/c/0", []byte("v")))
+
+	const writes = 20000
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for rev := int64(2); rev <= writes; rev++ {
+			if err := s.Apply([]wal.Entry{createEntry(rev, fmt.Sprintf("/c/%d", rev), []byte("v"))}); err != nil {
+				t.Errorf("Apply rev=%d: %v", rev, err)
+				return
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				r := s.CurrentRevision()
+				n, err := s.CountRange("/c/", ReadOptions{Revision: r})
+				if err != nil {
+					t.Errorf("CountRange(rev=%d): %v", r, err)
+					return
+				}
+				if n != r {
+					t.Errorf("CountRange(rev=%d) = %d, want %d", r, n, r)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	<-done
+}
+
 // TestReadAtHistoryAfterRecover feeds part of the history through Recover,
 // as a follower resync does on a live store: the ring must keep covering pins
 // on either side of that stretch and serve them as replay does.
