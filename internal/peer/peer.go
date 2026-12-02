@@ -105,10 +105,13 @@ func IsLeaderShutdown(err error) bool {
 //	[key bytes   ]           @80
 //	[valueLen    : uint32 ]  @80+keyLen
 //	[value bytes ]           @84+keyLen
+//	[uploadedSeq : int64  ]  optional, trailing
+//	[sent        : int64  ]  optional, after uploadedSeq
 //
 // AckMsg wire layout:
 //
 //	[revision  : int64  ]  8 bytes
+//	[promise   : int64  ]  optional; older leaders read only the revision
 type Codec struct{}
 
 func (Codec) Name() string { return "t4-bin" }
@@ -127,8 +130,15 @@ func (Codec) Marshal(v interface{}) ([]byte, error) {
 	case *WalEntryMsg:
 		return marshalWalEntryMsg(m)
 	case *AckMsg:
-		buf := make([]byte, 8)
+		n := 8
+		if m.Promise != 0 {
+			n = 16
+		}
+		buf := make([]byte, n)
 		binary.LittleEndian.PutUint64(buf, uint64(m.Revision))
+		if m.Promise != 0 {
+			binary.LittleEndian.PutUint64(buf[8:], uint64(m.Promise))
+		}
 		return buf, nil
 	default:
 		return json.Marshal(v)
@@ -144,6 +154,9 @@ func (Codec) Unmarshal(data []byte, v interface{}) error {
 			return fmt.Errorf("peer: AckMsg too short (%d bytes)", len(data))
 		}
 		m.Revision = int64(binary.LittleEndian.Uint64(data))
+		if len(data) >= 16 {
+			m.Promise = int64(binary.LittleEndian.Uint64(data[8:]))
+		}
 		return nil
 	default:
 		return json.Unmarshal(data, v)
@@ -158,8 +171,11 @@ func marshalWalEntryMsg(m *WalEntryMsg) ([]byte, error) {
 	kl := len(m.Key)
 	vl := len(m.Value)
 	n := walEntryMsgFixedSize + kl + vl
-	if m.UploadedSeq != 0 {
+	if m.UploadedSeq != 0 || m.Sent != 0 {
 		n += 8 // trailing; older peers stop reading after the value
+	}
+	if m.Sent != 0 {
+		n += 8
 	}
 	buf := make([]byte, n)
 	binary.LittleEndian.PutUint64(buf[0:], uint64(m.Revision))
@@ -188,8 +204,11 @@ func marshalWalEntryMsg(m *WalEntryMsg) ([]byte, error) {
 	copy(buf[80:], m.Key)
 	binary.LittleEndian.PutUint32(buf[80+kl:], uint32(vl))
 	copy(buf[84+kl:], m.Value)
-	if m.UploadedSeq != 0 {
+	if m.UploadedSeq != 0 || m.Sent != 0 {
 		binary.LittleEndian.PutUint64(buf[84+kl+vl:], uint64(m.UploadedSeq))
+	}
+	if m.Sent != 0 {
+		binary.LittleEndian.PutUint64(buf[92+kl+vl:], uint64(m.Sent))
 	}
 	return buf, nil
 }
@@ -226,6 +245,9 @@ func unmarshalWalEntryMsg(data []byte, m *WalEntryMsg) error {
 	if len(data) >= walEntryMsgFixedSize+kl+vl+8 {
 		m.UploadedSeq = int64(binary.LittleEndian.Uint64(data[84+kl+vl:]))
 	}
+	if len(data) >= walEntryMsgFixedSize+kl+vl+16 {
+		m.Sent = int64(binary.LittleEndian.Uint64(data[92+kl+vl:]))
+	}
 	return nil
 }
 
@@ -255,6 +277,10 @@ type FollowRequest struct {
 	// applies a batch only once it is declared committed, not on its Commit
 	// message, which precedes the ACK wait. Older leaders ignore it.
 	Visible bool `json:"visible,omitempty"`
+	// Promises makes the follower promise, with each ACK, not to take over
+	// for a while (see PromiseTTL and AckMsg.Promise). The leader then
+	// stamps its heartbeats with Sent. Older leaders ignore it.
+	Promises bool `json:"promises,omitempty"`
 }
 
 // AckMsg is sent by a follower to the leader on the bidi Follow stream to
@@ -263,6 +289,9 @@ type FollowRequest struct {
 // committing each batch to Pebble (quorum commit).
 type AckMsg struct {
 	Revision int64 `json:"revision"`
+	// Promise, if not zero, is the Sent stamp of a leader heartbeat: the
+	// follower promises not to take over within PromiseTTL of receiving it.
+	Promise int64 `json:"promise,omitempty"`
 }
 
 // WalEntryMsg is the wire representation of a wal.Entry. Receivers must use ID
@@ -294,6 +323,10 @@ type WalEntryMsg struct {
 	// UploadedSeq, on heartbeats, is the sequence up to which object storage
 	// holds every entry: followers delete their local WAL segments up to it.
 	UploadedSeq int64 `json:"uploaded_seq,omitempty"`
+	// Sent, on heartbeats to followers that promise, is when the leader sent
+	// it, on the leader's own clock. Followers return it in AckMsg.Promise;
+	// only the leader ever reads it as a time.
+	Sent int64 `json:"sent,omitempty"`
 	// Visible marks a message declaring entries up to CommitRevision
 	// committed: acknowledged and fenced, so a follower may apply them
 	// (#442). Sent only to followers that asked (FollowRequest.Visible), and
@@ -530,7 +563,7 @@ type WalStreamClient interface {
 // The client receives WalEntryMsgs and sends AckMsgs.
 type WalStream_FollowClient interface {
 	Recv() (*WalEntryMsg, error)
-	SendAck(rev int64) error
+	SendAck(rev, promise int64) error
 	grpc.ClientStream
 }
 
@@ -544,8 +577,8 @@ func (x *walStream_FollowClient) Recv() (*WalEntryMsg, error) {
 	return m, nil
 }
 
-func (x *walStream_FollowClient) SendAck(rev int64) error {
-	return x.ClientStream.SendMsg(&AckMsg{Revision: rev})
+func (x *walStream_FollowClient) SendAck(rev, promise int64) error {
+	return x.SendMsg(&AckMsg{Revision: rev, Promise: promise})
 }
 
 // ── gRPC service registration ─────────────────────────────────────────────────

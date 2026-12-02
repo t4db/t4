@@ -36,7 +36,7 @@ import (
 // take over after knownTakeoverDelay once the lock has not been renewed for
 // fastTTL: by then the leader has noticed the silence and left slow mode.
 //
-// The timing has three inputs; everything else that matters for safety is
+// The timing has four inputs; everything else that matters for safety is
 // derived from them below, and TestLeaseTimingInvariants checks the
 // inequalities the safety argument needs.
 
@@ -55,7 +55,11 @@ const (
 	// long after LastSeenNano.
 	fastTTL = election.FastTTL // 6 s
 
-	// The third input is Config.LeaderWatchInterval, the slow renewal
+	// promiseTTL is how long a follower promises, with each heartbeat it
+	// answers, not to take over (docs/design/fast-takeover.md).
+	promiseTTL = peer.PromiseTTL // 1 s
+
+	// The fourth input is Config.LeaderWatchInterval, the slow renewal
 	// interval.
 )
 
@@ -175,10 +179,15 @@ func (n *Node) checkLease() error {
 
 // mayTakeOver decides, on the lock record a takeover would replace, whether
 // its holder may be presumed gone. heardTerm and heardAt are the term of the
-// leader this node last heard heartbeats from and when (zero if never).
-func mayTakeOver(rec *election.LockRecord, heardTerm uint64, heardAt, now time.Time) bool {
+// leader this node last heard heartbeats from and when (zero if never), and
+// promised when it received the latest heartbeat of that leader it promised
+// on (zero if none).
+func mayTakeOver(rec *election.LockRecord, heardTerm uint64, heardAt, promised, now time.Time) bool {
 	if rec.Released() {
 		return true
+	}
+	if heardTerm == rec.Term && now.Before(promised.Add(promiseTTL)) {
+		return false
 	}
 	known := heardTerm != 0 && heardTerm == rec.Term && now.Sub(heardAt) < followerKnownWindow
 	if known {
