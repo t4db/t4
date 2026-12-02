@@ -186,3 +186,189 @@ func TestNoReadPastAListedFollowersPromise(t *testing.T) {
 		t.Fatal("the leader never tried to unlist the follower")
 	}
 }
+
+// TestListedFollowerTakesOverFast: when the leader dies (here: it loses its
+// followers and object storage at once), a listed follower takes over about
+// takeoverAfter after it last heard it, not knownTakeoverDelay, and holds
+// every write the leader acknowledged.
+func TestListedFollowerTakesOverFast(t *testing.T) {
+	shared := object.NewMem()
+	nodes := make([]*Node, 3)
+	stores := make([]*downStore, 3)
+	proxies := make([]*stallingProxy, 3)
+	for i := range nodes {
+		listen := freeAddrLocal(t)
+		proxies[i] = newStallingProxy(t, listen)
+		stores[i] = &downStore{Mem: shared}
+		n, err := Open(Config{
+			DataDir:           t.TempDir(),
+			ObjectStore:       stores[i],
+			NodeID:            fmt.Sprintf("fast-node-%d", i),
+			PeerListenAddr:    listen,
+			AdvertisePeerAddr: proxies[i].Addr(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes[i] = n
+		t.Cleanup(func() { _ = n.Close() })
+	}
+	leader := settleCluster(t, nodes)
+	var ids []string
+	idx := 0
+	for i, n := range nodes {
+		if n == leader {
+			idx = i
+		} else {
+			ids = append(ids, n.cfg.NodeID)
+		}
+	}
+	slices.Sort(ids)
+	waitInSync(t, shared, ids, 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rev, err := leader.Put(ctx, "/last", []byte("acked"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxies[idx].stall()
+	stores[idx].down.Store(true)
+	start := time.Now()
+	var next *Node
+	for next == nil {
+		if time.Since(start) > knownTakeoverDelay {
+			t.Fatalf("no takeover within knownTakeoverDelay (%v)", knownTakeoverDelay)
+		}
+		for i, n := range nodes {
+			if i != idx && n.IsLeader() {
+				next = n
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	took := time.Since(start)
+	t.Logf("%s took over %v after the leader died", next.cfg.NodeID, took.Round(time.Millisecond))
+	if took < takeoverAfter {
+		t.Fatalf("took over after %v, before takeoverAfter", took)
+	}
+	if took > takeoverAfter+2*time.Second {
+		t.Fatalf("took over after %v, want about takeoverAfter (%v)", took, takeoverAfter)
+	}
+	if err := next.WaitForRevision(ctx, rev); err != nil {
+		t.Fatal(err)
+	}
+	if kv, err := next.Get("/last"); err != nil || kv == nil || string(kv.Value) != "acked" {
+		t.Fatalf("new leader lacks the acknowledged write: %+v %v", kv, err)
+	}
+}
+
+// downStore is one node's view of a shared store; while down it fails every
+// call, as if that node lost object storage.
+type downStore struct {
+	*object.Mem
+	down atomic.Bool
+}
+
+var errDown = errors.New("object store unreachable")
+
+func (s *downStore) Put(ctx context.Context, key string, r io.Reader) error {
+	if s.down.Load() {
+		return errDown
+	}
+	return s.Mem.Put(ctx, key, r)
+}
+
+func (s *downStore) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	if s.down.Load() {
+		return nil, errDown
+	}
+	return s.Mem.Get(ctx, key)
+}
+
+func (s *downStore) Delete(ctx context.Context, key string) error {
+	if s.down.Load() {
+		return errDown
+	}
+	return s.Mem.Delete(ctx, key)
+}
+
+func (s *downStore) DeleteMany(ctx context.Context, keys []string) error {
+	if s.down.Load() {
+		return errDown
+	}
+	return s.Mem.DeleteMany(ctx, keys)
+}
+
+func (s *downStore) List(ctx context.Context, prefix string) ([]string, error) {
+	if s.down.Load() {
+		return nil, errDown
+	}
+	return s.Mem.List(ctx, prefix)
+}
+
+func (s *downStore) GetETag(ctx context.Context, key string) (*object.GetWithETag, error) {
+	if s.down.Load() {
+		return nil, errDown
+	}
+	return s.Mem.GetETag(ctx, key)
+}
+
+func (s *downStore) PutIfAbsent(ctx context.Context, key string, r io.Reader) error {
+	if s.down.Load() {
+		return errDown
+	}
+	return s.Mem.PutIfAbsent(ctx, key, r)
+}
+
+func (s *downStore) PutIfMatch(ctx context.Context, key string, r io.Reader, etag string) error {
+	if s.down.Load() {
+		return errDown
+	}
+	return s.Mem.PutIfMatch(ctx, key, r, etag)
+}
+
+// TestLiveLeaderKeepsPriority: a leader that loses its follower but reaches
+// object storage unlists it before the follower's takeoverAfter, so the
+// follower's takeover finds itself unlisted and fails.
+func TestLiveLeaderKeepsPriority(t *testing.T) {
+	shared := object.NewMem()
+	nodes := make([]*Node, 2)
+	proxies := make([]*stallingProxy, 2)
+	for i := range nodes {
+		listen := freeAddrLocal(t)
+		proxies[i] = newStallingProxy(t, listen)
+		n, err := Open(Config{
+			DataDir:           t.TempDir(),
+			ObjectStore:       shared,
+			NodeID:            fmt.Sprintf("prio-node-%d", i),
+			PeerListenAddr:    listen,
+			AdvertisePeerAddr: proxies[i].Addr(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes[i] = n
+		t.Cleanup(func() { _ = n.Close() })
+	}
+	leader := settleCluster(t, nodes)
+	idx, follower := 0, nodes[1]
+	if leader == nodes[1] {
+		idx, follower = 1, nodes[0]
+	}
+	waitInSync(t, shared, []string{follower.cfg.NodeID}, 10*time.Second)
+
+	proxies[idx].stall()
+	waitInSync(t, shared, nil, takeoverAfter)
+	// Past the follower's first takeover attempts, short of the 7 s rule
+	// for known followers, which a renewing leader holds off anyway.
+	time.Sleep(3 * time.Second)
+	if follower.IsLeader() || !leader.IsLeader() {
+		t.Fatalf("a follower cut off from a live leader took over (leader=%v follower=%v)", leader.IsLeader(), follower.IsLeader())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := leader.LinearizableGet(ctx, "/settle"); err != nil {
+		t.Fatalf("leader without its unlisted follower: %v", err)
+	}
+}

@@ -45,7 +45,7 @@ import (
 const (
 	// heartbeatInterval is how often leader and followers exchange
 	// heartbeats on the WAL stream.
-	heartbeatInterval = peer.HeartbeatInterval // 500 ms
+	heartbeatInterval = peer.HeartbeatInterval // 250 ms
 
 	// leaseSafetyMargin is the largest clock offset between two nodes the
 	// lease tolerates.
@@ -69,7 +69,7 @@ const (
 	// silenceTimeout is how long either side of a WAL stream goes without
 	// hearing the other before it drops the stream. The leader also stays in
 	// slow mode only while it heard every follower within this long.
-	silenceTimeout = peer.HeartbeatTimeout // 4 heartbeats = 2 s
+	silenceTimeout = peer.HeartbeatTimeout // 2 s
 
 	// fastRenewInterval leaves room for two missed renewals within fastTTL.
 	fastRenewInterval = fastTTL / 3 // 2 s
@@ -87,8 +87,18 @@ const (
 	// until silenceTimeout after it last heard the leader, the leader leaves
 	// slow mode once it has not heard the follower for silenceTimeout, their
 	// clocks may differ by leaseSafetyMargin, plus two heartbeats of slack
-	// for send cadence and delivery.
-	knownTakeoverDelay = 2*silenceTimeout + leaseSafetyMargin + 2*heartbeatInterval // 7 s
+	// for send cadence and delivery, at the 500 ms of earlier releases: the
+	// leader may run one.
+	knownTakeoverDelay = 2*silenceTimeout + leaseSafetyMargin + 2*legacyHeartbeatInterval // 7 s
+
+	// legacyHeartbeatInterval is the heartbeat interval of earlier releases.
+	legacyHeartbeatInterval = 500 * time.Millisecond
+
+	// takeoverAfter is how long a follower listed in the lock waits after it
+	// last heard the leader before it may take over (mayTakeOver). It
+	// exceeds promiseTTL by half, which is the difference in clock rates
+	// between two nodes that the promises tolerate.
+	takeoverAfter = promiseTTL * 3 / 2 // 1.5 s
 
 	// knownFollowerWindow is how long after a follower's stream ends the
 	// leader stays in fast mode for it. It is a protocol constant, not
@@ -119,8 +129,10 @@ const (
 	// evictAfter is how long a follower listed in the lock may go without
 	// promising before the leader unlists it. Until then the leader serves
 	// no reads once that follower's promise has run out, so it is shorter
-	// than promiseTTL: a leader losing a follower need not pause.
-	evictAfter = promiseTTL * 3 / 4 // 750 ms
+	// than promiseTTL: a leader losing a follower need not pause. It is also
+	// shorter than takeoverAfter, so a follower the live leader lost finds
+	// itself unlisted when it tries to take over, and fails.
+	evictAfter = 3 * heartbeatInterval // 750 ms
 )
 
 // leaseGrant is the result of the last successful lock write of this leader.
@@ -232,13 +244,25 @@ func (n *Node) inSyncWritten(ids []string) {
 // its holder may be presumed gone. heardTerm and heardAt are the term of the
 // leader this node last heard heartbeats from and when (zero if never), and
 // promised when it received the latest heartbeat of that leader it promised
-// on (zero if none).
-func mayTakeOver(rec *election.LockRecord, heardTerm uint64, heardAt, promised, now time.Time) bool {
+// on (zero if none). self is this node's ID.
+func mayTakeOver(rec *election.LockRecord, self string, heardTerm uint64, heardAt, promised, now time.Time) bool {
 	if rec.Released() {
 		return true
 	}
-	if heardTerm == rec.Term && now.Before(promised.Add(promiseTTL)) {
+	if heardTerm != rec.Term {
+		heardTerm, promised = 0, time.Time{}
+	}
+	if now.Before(promised.Add(promiseTTL)) {
 		return false
+	}
+	// The leader's lease depends on the promise of every follower the lock
+	// lists, and this one's has run out. It has promised since it started:
+	// a restarted one may have promised just before it stopped and goes by
+	// the rules below. promised is on the monotonic clock; heardAt is not,
+	// and only makes the rule stricter.
+	if !promised.IsZero() && slices.Contains(rec.InSync, self) &&
+		now.Sub(promised) >= takeoverAfter && now.Sub(heardAt) >= takeoverAfter {
+		return true
 	}
 	known := heardTerm != 0 && heardTerm == rec.Term && now.Sub(heardAt) < followerKnownWindow
 	if known {

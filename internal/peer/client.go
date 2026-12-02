@@ -32,19 +32,21 @@ const FollowerRetryInterval = 2 * time.Second
 const LeaderLivenessTTL = 3 * FollowerRetryInterval // 6 seconds
 
 // HeartbeatInterval is how often the leader and each follower send each other
-// a heartbeat on the Follow stream when both support it.
-const HeartbeatInterval = 500 * time.Millisecond
+// a heartbeat on the Follow stream when both support it. Several fit in a
+// PromiseTTL, so one late heartbeat does not let a promise run out.
+const HeartbeatInterval = 250 * time.Millisecond
 
 // HeartbeatTimeout is how long either side of a Follow stream waits without
 // hearing anything from the other before it gives up on the stream. It
-// catches partitions that drop packets without breaking the connection.
-const HeartbeatTimeout = 4 * HeartbeatInterval
+// catches partitions that drop packets without breaking the connection. It
+// stays at the 2 s of earlier releases, whose heartbeats are 500 ms apart.
+const HeartbeatTimeout = 2 * time.Second
 
 // PromiseTTL is how long a follower promises, with each ACK, not to take
 // over after receiving the leader heartbeat the ACK names. The leader counts
 // the same promise from when it sent that heartbeat, so the promise it relies
 // on ends first (docs/design/fast-takeover.md).
-const PromiseTTL = 2 * HeartbeatInterval
+const PromiseTTL = 4 * HeartbeatInterval
 
 // errLeaderSilent ends a Follow attempt when the leader stopped sending
 // heartbeats; the follower retries like after any other stream failure.
@@ -300,7 +302,9 @@ func (c *Client) Follow(ctx context.Context, fromRev int64, walFn func([]wal.Ent
 		}
 		wait := FollowerRetryInterval
 		takeoverAfter := time.Duration(c.takeoverAfter.Load())
-		if _, heard := c.LastHeard(); consecutiveFailures > 0 && takeoverAfter > 0 && !heard.IsZero() {
+		// Even after a stream that made progress: the watchdog may have ended
+		// it because the leader went unheard for takeoverAfter.
+		if _, heard := c.LastHeard(); takeoverAfter > 0 && !heard.IsZero() {
 			left := takeoverAfter - time.Since(heard)
 			if left <= 0 {
 				c.log.Debugf("peer: leader unheard for %v after %d attempts", time.Since(heard).Round(time.Millisecond), consecutiveFailures)
