@@ -96,6 +96,9 @@ func (n *Node) RenewLease(ctx context.Context, id int64, ttl time.Duration) erro
 	if err := n.checkLease(); err != nil {
 		return err
 	}
+	if err := n.raftConfirm(ctx); err != nil {
+		return err
+	}
 	n.renewals.renew(id, ttl, time.Now())
 	return nil
 }
@@ -125,6 +128,9 @@ func (n *Node) LeaseRenewedAt(ctx context.Context, ids []int64) ([]time.Time, er
 		return out, nil
 	}
 	if err := n.checkLease(); err != nil {
+		return nil, err
+	}
+	if err := n.raftConfirm(ctx); err != nil {
 		return nil, err
 	}
 	out := make([]time.Time, len(ids))

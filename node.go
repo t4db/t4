@@ -1455,6 +1455,9 @@ func (n *Node) WatchSendTimeout() time.Duration { return n.cfg.WatchSendTimeout 
 // current revision, then wait until this node has applied at least that far.
 // Returns nil immediately if the node is the leader or running single-node.
 func (n *Node) syncWithLeader(ctx context.Context) error {
+	if n.raft != nil {
+		return n.raftRead(ctx)
+	}
 	cli, err := n.readIndexClient()
 	if err != nil {
 		return err
@@ -1489,6 +1492,10 @@ func (n *Node) syncWithLeader(ctx context.Context) error {
 // read synced to less than other reads are could see an older state after
 // them. A read of the current state is not affected by compaction.
 func (n *Node) syncForRead(ctx context.Context, opts []ReadOption) error {
+	if n.raft != nil {
+		// Compactions are in the log too: one read index covers them.
+		return n.raftRead(ctx)
+	}
 	if err := n.syncWithLeader(ctx); err != nil {
 		return err
 	}

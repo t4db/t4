@@ -400,6 +400,9 @@ func (n *Node) LinearizableMetaList(ctx context.Context, prefix string) ([]MetaK
 // past revision. syncWithLeader's revision wait would not observe them; this
 // waits for the leader's applied WAL sequence instead.
 func (n *Node) syncAppliedWithLeader(ctx context.Context) error {
+	if n.raft != nil {
+		return n.raftRead(ctx)
+	}
 	cli, err := n.readIndexClient()
 	if cli == nil || err != nil {
 		return err

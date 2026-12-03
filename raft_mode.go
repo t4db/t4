@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -232,6 +233,37 @@ func (h raftHandler) JoinRaft(ctx context.Context, req *peer.RaftJoinRequest) er
 		return status.Error(codes.Unavailable, "t4: raft not started")
 	}
 	return h.n.raftJoin(ctx, req)
+}
+
+// raftRead is a linearizable read's sync step in Raft mode: once it
+// returns, this node has applied everything committed when it was called.
+func (n *Node) raftRead(ctx context.Context) error {
+	switch err := n.raft.node.ReadIndex(ctx); {
+	case err == nil:
+		return nil
+	case errors.Is(err, raftnode.ErrReadTimeout):
+		return fmt.Errorf("%w: %v", ErrNoLeader, err)
+	case errors.Is(err, raft.ErrStopped):
+		return ErrClosed
+	default:
+		return err
+	}
+}
+
+// raftConfirm confirms, in Raft mode, that this node still leads, for what
+// it answers from memory alone: lease renewals. It is a no-op in lock mode,
+// where checkLease does it.
+func (n *Node) raftConfirm(ctx context.Context) error {
+	if n.raft == nil {
+		return nil
+	}
+	if err := n.raftRead(ctx); err != nil {
+		return err
+	}
+	if n.loadRole() != roleLeader {
+		return fmt.Errorf("%w: no longer the Raft leader", ErrNoLeader)
+	}
+	return nil
 }
 
 // raftForwardCheck refuses a forwarded request on a node that is not the
@@ -454,6 +486,10 @@ func (n *Node) raftRearm(term uint64) {
 		return
 	}
 	db := n.db.Load()
+	// As etcd does on promotion: a lease renewed by the previous leader
+	// may have been renewed until that leader stepped down, at most an
+	// election timeout ago, so every lease counts as renewed that far ahead.
+	n.renewals.startTerm(time.Now().Add(r.node.ElectionTimeout()))
 	n.mu.Lock()
 	n.term = term
 	n.nextRev = db.CurrentRevision()
