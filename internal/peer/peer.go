@@ -140,6 +140,8 @@ func (Codec) Marshal(v interface{}) ([]byte, error) {
 			binary.LittleEndian.PutUint64(buf[8:], uint64(m.Promise))
 		}
 		return buf, nil
+	case *RaftMsg:
+		return m.Data, nil
 	default:
 		return json.Marshal(v)
 	}
@@ -157,6 +159,9 @@ func (Codec) Unmarshal(data []byte, v interface{}) error {
 		if len(data) >= 16 {
 			m.Promise = int64(binary.LittleEndian.Uint64(data[8:]))
 		}
+		return nil
+	case *RaftMsg:
+		m.Data = data
 		return nil
 	default:
 		return json.Unmarshal(data, v)
