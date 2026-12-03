@@ -138,3 +138,56 @@ func retainedLogRecords(b *testing.B, s *Store) int {
 	}
 	return n
 }
+
+// BenchmarkCompactTxnChains measures the reclaim walk over versions written
+// by large transactions: every key of a txn of txnOps puts is overwritten by
+// the next txn, and each compaction reclaims the version below its window.
+// Each such version is found by scanning its txn's sub-ops, and the walk once
+// did that scan per key, making it quadratic in txnOps (#469).
+func BenchmarkCompactTxnChains(b *testing.B) {
+	for _, txnOps := range []int{500, 2000} {
+		b.Run(fmt.Sprintf("ops=%d", txnOps), func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				s, err := OpenMem()
+				if err != nil {
+					b.Fatalf("OpenMem: %v", err)
+				}
+				txn := func(rev int64, prev int64) wal.Entry {
+					ops := make([]wal.TxnSubOp, txnOps)
+					for k := range ops {
+						op := wal.TxnSubOp{Op: wal.OpCreate, Key: fmt.Sprintf("k%06d", k), Value: []byte("v"), CreateRevision: 1}
+						if prev > 0 {
+							op.Op, op.PrevRevision = wal.OpUpdate, prev
+						}
+						ops[k] = op
+					}
+					return wal.Entry{Revision: rev, Term: 1, Op: wal.OpTxn, Value: wal.EncodeTxnOps(ops)}
+				}
+				// Txns at 1, 3 and 5, each followed by a compaction past it:
+				// the third compaction reclaims rev 3 by walking from rev 5's
+				// anchor, so every key looks its version up inside a txn.
+				for rev := int64(1); rev <= 5; rev += 2 {
+					var prev int64
+					if rev > 1 {
+						prev = rev - 2
+					}
+					if err := s.Apply([]wal.Entry{txn(rev, prev), createEntry(rev+1, fmt.Sprintf("o%d", rev), []byte("v"))}); err != nil {
+						b.Fatalf("Apply: %v", err)
+					}
+					if rev < 5 {
+						if err := s.Apply([]wal.Entry{compactEntry(rev+1, rev+1)}); err != nil {
+							b.Fatalf("compact: %v", err)
+						}
+					}
+				}
+				b.StartTimer()
+				if err := s.Apply([]wal.Entry{compactEntry(6, 6)}); err != nil {
+					b.Fatalf("compact: %v", err)
+				}
+				b.StopTimer()
+				_ = s.Close()
+			}
+		})
+	}
+}
