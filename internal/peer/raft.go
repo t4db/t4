@@ -14,16 +14,33 @@ type RaftMsg struct {
 	Data []byte
 }
 
-// RaftHandler takes the Raft messages a peer sends.
-type RaftHandler interface {
-	StepRaft(ctx context.Context, data []byte) error
+// RaftJoinRequest asks a Raft mode cluster's leader to add a node.
+type RaftJoinRequest struct {
+	ID   uint64 `json:"id"`
+	Name string `json:"name"`
+	Addr string `json:"addr"`
 }
 
-const raftSendMethod = "/peer.Raft/Send"
+// RaftJoinResponse answers a RaftJoinRequest.
+type RaftJoinResponse struct{}
+
+// RaftHandler takes the Raft messages and join requests peers send.
+type RaftHandler interface {
+	StepRaft(ctx context.Context, data []byte) error
+	JoinRaft(ctx context.Context, req *RaftJoinRequest) error
+}
+
+const (
+	raftSendMethod = "/peer.Raft/Send"
+	raftJoinMethod = "/peer.Raft/Join"
+)
 
 var raftServiceDesc = grpc.ServiceDesc{
 	ServiceName: "peer.Raft",
 	HandlerType: (*RaftHandler)(nil),
+	Methods: []grpc.MethodDesc{
+		{MethodName: "Join", Handler: raftJoinHandler},
+	},
 	Streams: []grpc.StreamDesc{
 		{StreamName: "Send", Handler: raftSendHandler, ClientStreams: true},
 	},
@@ -71,4 +88,17 @@ func NewRaftStream(ctx context.Context, cc grpc.ClientConnInterface, opts ...grp
 		return nil, err
 	}
 	return &raftSendClient{s}, nil
+}
+
+func raftJoinHandler(srv interface{}, ctx context.Context, dec func(interface{}) error, _ grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RaftJoinRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	return &RaftJoinResponse{}, srv.(RaftHandler).JoinRaft(ctx, in)
+}
+
+// RaftJoin sends req to the peer behind cc, which must use Codec.
+func RaftJoin(ctx context.Context, cc grpc.ClientConnInterface, req *RaftJoinRequest) error {
+	return cc.Invoke(ctx, raftJoinMethod, req, new(RaftJoinResponse))
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/t4db/t4/internal/peer"
 	"github.com/t4db/t4/internal/raftnode"
 	"github.com/t4db/t4/internal/wal"
+	"github.com/t4db/t4/pkg/object"
 )
 
 // Raft mode (docs/design/raft-mode.md): the Raft log orders writes, and
@@ -40,7 +41,16 @@ import (
 type raftState struct {
 	node  *raftnode.Node
 	id    uint64
-	addrs map[uint64]string // Raft ID → peer address
+	store object.Store // holds the cluster record (raft_membership.go)
+
+	// applied is the Raft index of the last entry applied to Pebble; a
+	// restart hands entries back from the start of the log. Ready loop only.
+	applied uint64
+
+	recordMu sync.Mutex // serializes raftWriteRecord
+
+	leaderMu   sync.Mutex
+	leaderAddr string // where n.leaderCli points; guarded by leaderMu
 
 	mu        sync.Mutex
 	proposals map[uint64]*raftProposal // this node's, by proposal ID
@@ -66,24 +76,11 @@ var errRaftStale = fmt.Errorf("%w: leadership changed before the write was commi
 
 // checkRaftConfig validates a Raft mode Config.
 func checkRaftConfig(cfg *Config) error {
-	if cfg.ObjectStore != nil {
-		// shortcut: object storage in Raft mode comes with WAL upload and
-		// checkpoints (design phase 5).
-		return errors.New("t4: Raft mode does not use object storage yet")
+	if cfg.ObjectStore == nil {
+		return errors.New("t4: Raft mode needs ObjectStore: members find each other through it")
 	}
 	if cfg.PeerListenAddr == "" {
 		return errors.New("t4: Raft mode needs PeerListenAddr")
-	}
-	if _, ok := cfg.InitialCluster[cfg.NodeID]; !ok {
-		return fmt.Errorf("t4: InitialCluster does not list this node %q", cfg.NodeID)
-	}
-	ids := map[uint64]string{}
-	for name := range cfg.InitialCluster {
-		id := raftnode.ID(name)
-		if other, dup := ids[id]; dup {
-			return fmt.Errorf("t4: InitialCluster members %q and %q have the same Raft ID", other, name)
-		}
-		ids[id] = name
 	}
 	if cfg.WAL == nil {
 		cfg.WAL = raftWAL{}
@@ -102,23 +99,53 @@ func (raftWAL) AppendBatch(context.Context, []*wal.Entry) error { return nil }
 func (raftWAL) SealAndFlush(int64) error                        { return nil }
 func (raftWAL) Close() error                                    { return nil }
 
-// startRaft starts the peer server and the Raft node. The node starts as a
+// startRaft starts the peer server and the Raft node, founding the
+// cluster or joining it (raft_membership.go). The node starts as a
 // follower; it takes writes once it is elected and has applied its term's
 // first entry (raftElected).
-func (n *Node) startRaft() error {
+func (n *Node) startRaft(store object.Store) error {
+	dir := filepath.Join(n.cfg.DataDir, "raft")
+	id, fresh, err := raftnode.LoadID(dir)
+	if err != nil {
+		return err
+	}
 	r := &raftState{
-		id:        raftnode.ID(n.cfg.NodeID),
-		addrs:     map[uint64]string{},
+		id:        id,
+		store:     store,
 		proposals: map[uint64]*raftProposal{},
 		nextID:    uint64(time.Now().UnixNano()),
 		started:   make(chan struct{}),
 	}
-	for name, addr := range n.cfg.InitialCluster {
-		r.addrs[raftnode.ID(name)] = addr
-	}
 	applied, err := n.db.Load().RaftApplied()
 	if err != nil {
 		return err
+	}
+	r.applied = applied
+	n.raft = r
+
+	self := n.raftSelf()
+	var bootstrap []raftnode.Member
+	addrs := map[uint64]string{}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rec, err := readRaftCluster(ctx, store)
+	if err != nil {
+		return err
+	}
+	if fresh {
+		var founder bool
+		if rec, founder, err = raftFound(ctx, store, self); err != nil {
+			return err
+		}
+		if founder {
+			bootstrap = []raftnode.Member{self}
+			n.log.Infof("t4: founding Raft cluster as %s", n.cfg.NodeID)
+		}
+	}
+	if rec != nil {
+		for _, m := range rec.Members {
+			addrs[m.ID] = m.Addr
+		}
 	}
 
 	lis, err := net.Listen("tcp", n.cfg.PeerListenAddr)
@@ -135,16 +162,16 @@ func (n *Node) startRaft() error {
 	peer.RegisterWalStreamServer(srv, peerSrv)
 	peer.RegisterRaftServer(srv, raftHandler{n})
 
-	n.raft = r
 	rn, err := raftnode.Start(raftnode.Config{
-		ID:        r.id,
-		Peers:     r.addrs,
-		Dir:       filepath.Join(n.cfg.DataDir, "raft"),
-		Applied:   applied,
-		Apply:     n.raftApply,
-		OnLeader:  n.raftLeaderChanged,
-		ClientTLS: n.cfg.PeerClientTLS,
-		Logger:    raftLogger{n.log},
+		ID:           r.id,
+		Bootstrap:    bootstrap,
+		Addrs:        addrs,
+		Dir:          dir,
+		Apply:        n.raftApply,
+		OnLeader:     n.raftLeaderChanged,
+		OnMembership: n.raftMembershipChanged,
+		ClientTLS:    n.cfg.PeerClientTLS,
+		Logger:       raftLogger{n.log},
 	})
 	if err != nil {
 		_ = lis.Close()
@@ -164,7 +191,10 @@ func (n *Node) startRaft() error {
 			n.stop(fmt.Errorf("t4: raft: %w", err))
 		}
 	}()
-	n.log.Infof("t4: Raft mode: node %s (%x), %d members, applied through %d", n.cfg.NodeID, r.id, len(r.addrs), applied)
+	n.bgWg.Add(2)
+	go func() { defer n.bgWg.Done(); n.raftJoinLoop(n.bgCtx) }()
+	go func() { defer n.bgWg.Done(); n.raftMembershipLoop(n.bgCtx) }()
+	n.log.Infof("t4: Raft mode: node %s (%x), applied through %d", n.cfg.NodeID, r.id, applied)
 	return nil
 }
 
@@ -189,6 +219,19 @@ func (h raftHandler) StepRaft(ctx context.Context, data []byte) error {
 		return status.Error(codes.Unavailable, "t4: raft not started")
 	}
 	return r.node.StepRaft(ctx, data)
+}
+
+func (h raftHandler) JoinRaft(ctx context.Context, req *peer.RaftJoinRequest) error {
+	r := h.n.raft
+	if r == nil {
+		return status.Error(codes.Unavailable, "t4: raft not started")
+	}
+	select {
+	case <-r.started:
+	default:
+		return status.Error(codes.Unavailable, "t4: raft not started")
+	}
+	return h.n.raftJoin(ctx, req)
 }
 
 // raftForwardCheck refuses a forwarded request on a node that is not the
@@ -256,6 +299,9 @@ func (n *Node) raftApply(ents []*pb.Entry) error {
 	r := n.raft
 	<-r.started
 	for _, re := range ents {
+		if re.GetIndex() <= r.applied {
+			continue // applied before a restart
+		}
 		if len(re.GetData()) == 0 {
 			n.raftElected(re.GetTerm())
 			continue
@@ -279,6 +325,7 @@ func (n *Node) raftApply(ents []*pb.Entry) error {
 			if err := db.ApplyRaft(entries, re.GetIndex()); err != nil {
 				return err
 			}
+			r.applied = re.GetIndex()
 			n.maybeRecordRevisionSample(entries)
 		}
 		if proposer != r.id {
@@ -346,14 +393,37 @@ func (n *Node) raftLeaderChanged(lead, term uint64) {
 		// Whether a write in flight commits is now up to the next leader.
 		n.raftFail(func(*raftProposal) bool { return true }, fmt.Errorf("%w: leadership lost while the write was in flight", ErrTimeout))
 	}
+	n.raftSetLeaderClient(lead)
+	n.updateMetrics()
+}
+
+// raftSetLeaderClient points write forwarding at lead's address, once the
+// membership names it: a joiner can hear from the leader before it has
+// applied the change that added the leader.
+func (n *Node) raftSetLeaderClient(lead uint64) {
+	r := n.raft
+	addr := ""
+	if lead != r.id {
+		mem := r.node.Membership()
+		for _, m := range append(mem.Voters, mem.Learners...) {
+			if m.ID == lead {
+				addr = m.Addr
+			}
+		}
+	}
+	r.leaderMu.Lock()
+	defer r.leaderMu.Unlock()
+	if addr == r.leaderAddr {
+		return
+	}
+	r.leaderAddr = addr
 	var cli *peer.Client
-	if addr, ok := r.addrs[lead]; ok && lead != r.id {
+	if addr != "" {
 		cli = peer.NewClient(addr, n.cfg.NodeID, n.cfg.FollowerMaxRetries, n.cfg.PeerClientTLS, n.log, n.cfg.TracerProvider)
 	}
 	if old := n.leaderCli.Swap(cli); old != nil {
 		old.Close()
 	}
-	n.updateMetrics()
 }
 
 // raftDemote stops this node taking writes until raftRearm; it reports

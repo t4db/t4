@@ -31,7 +31,7 @@ func terms(t *testing.T, s *Storage, lo, hi uint64) []uint64 {
 
 func open(t *testing.T, dir string) *Storage {
 	t.Helper()
-	s, err := Open(dir, []uint64{1, 2, 3})
+	s, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,9 +51,8 @@ func TestStorageContract(t *testing.T) {
 	if term, err := s.Term(0); err != nil || term != 0 {
 		t.Fatalf("Term(0) = %d, %v", term, err)
 	}
-	_, cs, _ := s.InitialState()
-	if !slices.Equal(cs.GetVoters(), []uint64{1, 2, 3}) {
-		t.Fatalf("voters = %v", cs.GetVoters())
+	if !s.Empty() {
+		t.Fatal("a new log is not empty")
 	}
 
 	hs := &pb.HardState{Term: new(uint64(2)), Vote: new(uint64(1)), Commit: new(uint64(3))}
@@ -79,7 +78,10 @@ func TestStorageContract(t *testing.T) {
 		t.Fatalf("Entries with maxSize 0 returned %d entries", len(es))
 	}
 
-	if err := s.Compact(2, []byte("cp")); err != nil {
+	if s.Empty() {
+		t.Fatal("a log with entries is empty")
+	}
+	if err := s.Compact(2, &pb.ConfState{Voters: []uint64{1, 2, 3}}, []byte("cp")); err != nil {
 		t.Fatal(err)
 	}
 	if f, _ := s.FirstIndex(); f != 3 {
@@ -94,7 +96,7 @@ func TestStorageContract(t *testing.T) {
 	if _, err := s.Entries(2, 4, ^uint64(0)); !errors.Is(err, raft.ErrCompacted) {
 		t.Fatalf("Entries(2) after compaction: %v", err)
 	}
-	if err := s.Compact(2, nil); !errors.Is(err, raft.ErrCompacted) {
+	if err := s.Compact(2, nil, nil); !errors.Is(err, raft.ErrCompacted) {
 		t.Fatalf("second Compact(2): %v", err)
 	}
 	// Entries the snapshot already covers are skipped.
@@ -116,7 +118,7 @@ func TestStorageContract(t *testing.T) {
 		t.Fatalf("after restart: terms %v", got)
 	}
 	snap, _ := s.Snapshot()
-	if snap.GetMetadata().GetIndex() != 2 || string(snap.GetData()) != "cp" {
+	if snap.GetMetadata().GetIndex() != 2 || string(snap.GetData()) != "cp" || !slices.Equal(snap.GetMetadata().GetConfState().GetVoters(), []uint64{1, 2, 3}) {
 		t.Fatalf("snapshot after restart: %v", snap)
 	}
 

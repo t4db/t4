@@ -615,6 +615,18 @@ func Open(cfg Config) (*Node, error) {
 		if err := checkConditionalWrites(cfg, log); err != nil {
 			return nil, err
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err := checkConsensusMarker(ctx, cfg)
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+	}
+	var raftStore object.Store
+	if cfg.Consensus == ConsensusRaft {
+		// shortcut: in Raft mode object storage only holds the cluster
+		// record until design phase 6 puts the WAL and checkpoints there.
+		raftStore, cfg.ObjectStore = cfg.ObjectStore, nil
 	}
 
 	// ── Restore checkpoint ───────────────────────────────────────────────────
@@ -1051,7 +1063,7 @@ func Open(cfg Config) (*Node, error) {
 
 	// ── Determine role ───────────────────────────────────────────────────────
 	if cfg.Consensus == ConsensusRaft {
-		if err := n.startRaft(); err != nil {
+		if err := n.startRaft(raftStore); err != nil {
 			bgCancel()
 			_ = w.Close()
 			_ = db.Close()

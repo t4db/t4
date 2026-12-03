@@ -26,52 +26,91 @@ type outMsg struct {
 }
 
 // transport sends Raft messages, one stream and one goroutine per peer, so a
-// slow or unreachable peer never holds up the Ready loop.
+// slow or unreachable peer never holds up the Ready loop. Peers come and go
+// with membership changes.
 type transport struct {
-	node   raft.Node
+	self  uint64
+	creds credentials.TransportCredentials
+	node  raft.Node
+	ctx   context.Context
+
+	mu     sync.Mutex
 	peers  map[uint64]*sender
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 }
 
 type sender struct {
-	id   uint64
-	conn *grpc.ClientConn
-	q    chan outMsg
+	id     uint64
+	addr   string
+	conn   *grpc.ClientConn
+	q      chan outMsg
+	cancel context.CancelFunc
 }
 
-func newTransport(self uint64, addrs map[uint64]string, creds credentials.TransportCredentials, node raft.Node) *transport {
+func newTransport(self uint64, creds credentials.TransportCredentials, node raft.Node) *transport {
 	if creds == nil {
 		creds = insecure.NewCredentials()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	t := &transport{node: node, peers: map[uint64]*sender{}, cancel: cancel}
-	for id, addr := range addrs {
-		if id == self {
-			continue
-		}
-		// NewClient only fails on a malformed target; such a peer counts
-		// as unreachable.
-		conn, _ := grpc.NewClient(addr,
-			grpc.WithTransportCredentials(creds),
-			grpc.WithDefaultCallOptions(grpc.ForceCodec(peer.Codec{}), grpc.MaxCallSendMsgSize(math.MaxInt32)))
-		s := &sender{id: id, conn: conn, q: make(chan outMsg, queueLen)}
-		t.peers[id] = s
-		t.wg.Add(1)
-		go func() {
-			defer t.wg.Done()
-			t.run(ctx, s)
-		}()
+	return &transport{self: self, creds: creds, node: node, ctx: ctx, peers: map[uint64]*sender{}, cancel: cancel}
+}
+
+// setAddr sends id's messages to addr from now on.
+func (t *transport) setAddr(id uint64, addr string) {
+	if id == t.self || addr == "" {
+		return
 	}
-	return t
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if s, ok := t.peers[id]; ok {
+		if s.addr == addr {
+			return
+		}
+		t.stopSender(s)
+	}
+	// NewClient only fails on a malformed target; such a peer counts as
+	// unreachable.
+	conn, _ := grpc.NewClient(addr,
+		grpc.WithTransportCredentials(t.creds),
+		grpc.WithDefaultCallOptions(grpc.ForceCodec(peer.Codec{}), grpc.MaxCallSendMsgSize(math.MaxInt32)))
+	ctx, cancel := context.WithCancel(t.ctx)
+	s := &sender{id: id, addr: addr, conn: conn, q: make(chan outMsg, queueLen), cancel: cancel}
+	t.peers[id] = s
+	t.wg.Add(1)
+	go func() {
+		defer t.wg.Done()
+		t.run(ctx, s)
+		if s.conn != nil {
+			_ = s.conn.Close()
+		}
+	}()
+}
+
+// remove stops sending to id.
+func (t *transport) remove(id uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if s, ok := t.peers[id]; ok {
+		t.stopSender(s)
+	}
+}
+
+func (t *transport) stopSender(s *sender) {
+	s.cancel()
+	delete(t.peers, s.id)
 }
 
 // send queues msgs. It marshals them here, in the Ready loop, because the
 // library may reuse what they point to after Advance.
 func (t *transport) send(msgs []*pb.Message) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	for _, m := range msgs {
 		s, ok := t.peers[m.GetTo()]
 		if !ok {
+			// No address yet: a member the log has not named.
+			t.node.ReportUnreachable(m.GetTo())
 			continue
 		}
 		snap := m.GetType() == pb.MessageType_MsgSnap
@@ -130,11 +169,6 @@ func (t *transport) run(ctx context.Context, s *sender) {
 func (t *transport) stop() {
 	t.cancel()
 	t.wg.Wait()
-	for _, s := range t.peers {
-		if s.conn != nil {
-			_ = s.conn.Close()
-		}
-	}
 }
 
 var errNoConn = errors.New("raftnode: no connection")

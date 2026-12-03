@@ -20,6 +20,7 @@ import (
 var (
 	keyHardState = []byte("h")
 	keySnapshot  = []byte("s")
+	keyID        = []byte("i")
 )
 
 const entryPrefix = 'e'
@@ -31,45 +32,36 @@ func entryKey(i uint64) []byte {
 	return k
 }
 
-// Storage is a raft.MemoryStorage persisted in Pebble. The snapshot holds
-// the membership and where the log starts.
+// Storage is a raft.MemoryStorage persisted in Pebble. The snapshot marks
+// where the log starts and the membership up to there; later membership
+// changes are entries in the log.
 type Storage struct {
 	*raft.MemoryStorage
 	db *pebble.DB
 }
 
-// Open opens or creates the log in dir. On first open the log starts empty
-// with voters as its membership; later opens ignore voters.
-func Open(dir string, voters []uint64) (*Storage, error) {
+// Open opens or creates the log in dir.
+func Open(dir string) (*Storage, error) {
 	db, err := pebble.Open(dir, &pebble.Options{Logger: quietLogger{}})
 	if err != nil {
 		return nil, fmt.Errorf("raftlog: open %s: %w", dir, err)
 	}
 	s := &Storage{MemoryStorage: raft.NewMemoryStorage(), db: db}
-	if err := s.load(voters); err != nil {
+	if err := s.load(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *Storage) load(voters []uint64) error {
+func (s *Storage) load() error {
 	snap := &pb.Snapshot{}
 	switch err := s.get(keySnapshot, snap); {
-	case errors.Is(err, pebble.ErrNotFound):
-		snap = &pb.Snapshot{Metadata: &pb.SnapshotMetadata{ConfState: &pb.ConfState{Voters: voters}}}
-		b := s.db.NewBatch()
-		defer func() { _ = b.Close() }()
-		if err := put(b, keySnapshot, snap); err != nil {
+	case err == nil:
+		if err := s.ApplySnapshot(snap); err != nil {
 			return err
 		}
-		if err := b.Commit(pebble.Sync); err != nil {
-			return fmt.Errorf("raftlog: write initial state: %w", err)
-		}
-	case err != nil:
-		return err
-	}
-	if err := s.ApplySnapshot(snap); err != nil {
+	case !errors.Is(err, pebble.ErrNotFound):
 		return err
 	}
 	hs := &pb.HardState{}
@@ -110,6 +102,27 @@ func (s *Storage) get(key []byte, m proto.Message) error {
 		return fmt.Errorf("raftlog: decode %q: %w", key, err)
 	}
 	return nil
+}
+
+// ID returns the Raft ID saved with SetID, or 0.
+func (s *Storage) ID() (uint64, error) {
+	v, closer, err := s.db.Get(keyID)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = closer.Close() }()
+	if len(v) != 8 {
+		return 0, fmt.Errorf("raftlog: Raft ID is %d bytes", len(v))
+	}
+	return binary.BigEndian.Uint64(v), nil
+}
+
+// SetID saves the node's Raft ID.
+func (s *Storage) SetID(id uint64) error {
+	return s.db.Set(keyID, binary.BigEndian.AppendUint64(nil, id), pebble.Sync)
 }
 
 // Close closes the Pebble instance.
@@ -163,9 +176,18 @@ func (s *Storage) Save(hs *pb.HardState, ents []*pb.Entry, snap *pb.Snapshot) er
 	return nil
 }
 
+// Empty reports whether nothing was ever saved: a node starting for the
+// first time.
+func (s *Storage) Empty() bool {
+	hs, _, _ := s.InitialState()
+	last, _ := s.LastIndex()
+	return raft.IsEmptyHardState(hs) && last == 0
+}
+
 // Compact drops the log up to and including i, replacing it with a snapshot
-// at i that carries data. i must be an applied index.
-func (s *Storage) Compact(i uint64, data []byte) error {
+// at i that carries cs, the membership as of i, and data. i must be an
+// applied index.
+func (s *Storage) Compact(i uint64, cs *pb.ConfState, data []byte) error {
 	prev, err := s.Snapshot()
 	if err != nil {
 		return err
@@ -173,7 +195,7 @@ func (s *Storage) Compact(i uint64, data []byte) error {
 	if i <= prev.GetMetadata().GetIndex() {
 		return raft.ErrCompacted
 	}
-	snap, err := s.CreateSnapshot(i, prev.GetMetadata().GetConfState(), data)
+	snap, err := s.CreateSnapshot(i, cs, data)
 	if err != nil {
 		return err
 	}
