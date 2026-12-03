@@ -1,6 +1,7 @@
 package t4
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -38,11 +38,7 @@ func replayPinned(ctx context.Context, db *istore.Store, rp *RestorePoint, after
 		seg := rp.WALSegments[i]
 		return rp.Store.GetVersioned(ctx, seg.Key, seg.VersionID)
 	}
-	merged, err := mergeWALSegments(keys, open, afterSeq, nil, "replayPinned", log)
-	if err != nil || len(merged) == 0 {
-		return err
-	}
-	return db.Recover(merged)
+	return mergeWALSegments(keys, open, afterSeq, nil, "replayPinned", log, db.Recover)
 }
 
 // restoreDBIfBehindCheckpoint checks whether the node's Pebble database is
@@ -246,11 +242,7 @@ func replayRemote(ctx context.Context, db *istore.Store, obj object.Store, after
 		b = &replayBoundary{term: t, coveredThrough: coveredThrough}
 	}
 	open := func(i int) (io.ReadCloser, error) { return obj.Get(ctx, keys[i]) }
-	merged, err := mergeWALSegments(keys, open, afterSeq, b, "replayRemote", log)
-	if err != nil || len(merged) == 0 {
-		return err
-	}
-	return db.Recover(merged)
+	return mergeWALSegments(keys, open, afterSeq, b, "replayRemote", log, db.Recover)
 }
 
 // replayBoundary is what object storage's log must continue: the term of the
@@ -281,10 +273,16 @@ func (e *divergedError) Error() string {
 var errBoundaryUnverified = errors.New("object storage lacks the entry at the replay boundary")
 
 // mergeWALSegments reads the WAL segments at object keys, opened through
-// open, and returns their entries with Sequence > afterSeq as one history in
-// sequence order. With a boundary it also checks that the history continues
-// the caller's log at afterSeq. what names the caller in errors and logs.
-func mergeWALSegments(keys []string, open func(i int) (io.ReadCloser, error), afterSeq int64, boundary *replayBoundary, what string, log Logger) ([]wal.Entry, error) {
+// open, and hands apply their entries with Sequence > afterSeq as one
+// history in sequence order, in chunks of about replayChunkBytes: a backlog
+// is streamed, one segment in memory at a time, not merged whole (#474).
+// With a boundary it first checks that the history continues the caller's
+// log at afterSeq. what names the caller in errors and logs.
+//
+// A hole fails it once reached, after the chunks before it were applied:
+// those continue the caller's log, and the caller repairs the rest (a
+// fresher checkpoint) or stops.
+func mergeWALSegments(keys []string, open func(i int) (io.ReadCloser, error), afterSeq int64, boundary *replayBoundary, what string, log Logger, apply func([]wal.Entry) error) error {
 	// Build per-term cutoffs to handle leader-change conflicts.
 	//
 	// When a new leader takes over at sequence X, it starts writing a new term
@@ -304,19 +302,24 @@ func mergeWALSegments(keys []string, open func(i int) (io.ReadCloser, error), af
 	// upload there is one per write, and a restart would otherwise download
 	// every segment since the last GC.
 	firsts := map[uint64][]int64{}
+	var newest uint64
 	for _, key := range keys {
 		term, first := parseWALKey(key)
 		firsts[term] = append(firsts[term], first)
+		newest = max(newest, term)
 	}
 	for _, fs := range firsts {
 		slices.Sort(fs)
 	}
-
-	var all []wal.Entry
+	type segment struct {
+		i     int
+		term  uint64
+		first int64
+	}
+	var segs []segment
 	for i, key := range keys {
 		term, first := parseWALKey(key)
-		termCutoff := cutoff[term]
-		end := termCutoff
+		end := cutoff[term]
 		fs := firsts[term]
 		if j, _ := slices.BinarySearch(fs, first+1); j < len(fs) {
 			end = min(end, fs[j])
@@ -324,84 +327,95 @@ func mergeWALSegments(keys []string, open func(i int) (io.ReadCloser, error), af
 		if end-1 < afterSeq || (end-1 == afterSeq && boundary == nil) {
 			continue
 		}
+		segs = append(segs, segment{i, term, first})
+	}
+	// In sequence order. After the cutoffs no sequence survives in two
+	// terms, and segments of one term hold the same entries where they
+	// overlap, so the first copy of each sequence is the one.
+	slices.SortFunc(segs, func(a, b segment) int {
+		return cmp.Or(cmp.Compare(a.first, b.first), cmp.Compare(a.term, b.term))
+	})
 
-		rc, err := open(i)
+	checkBoundary := boundary != nil && afterSeq > 0
+	expected := afterSeq + 1
+	var (
+		chunk     []wal.Entry
+		chunkSize int
+	)
+	flush := func() error {
+		if len(chunk) == 0 {
+			return nil
+		}
+		err := apply(chunk)
+		chunk, chunkSize = nil, 0
+		return err
+	}
+	for _, sg := range segs {
+		key := keys[sg.i]
+		rc, err := open(sg.i)
 		if err != nil {
-			return nil, fmt.Errorf("%s get %q: %w", what, key, err)
+			return fmt.Errorf("%s get %q: %w", what, key, err)
 		}
 		sr, err := wal.NewSegmentReader(rc)
 		if err != nil {
 			_ = rc.Close()
-			return nil, fmt.Errorf("%s segment %q: %w", what, key, err)
+			return fmt.Errorf("%s segment %q: %w", what, key, err)
 		}
 		entries, readErr := sr.ReadAll()
 		_ = rc.Close()
 		if errors.Is(readErr, wal.ErrUnknownOp) {
-			return nil, fmt.Errorf("%s segment %q: %w", what, key, readErr)
+			return fmt.Errorf("%s segment %q: %w", what, key, readErr)
 		}
 		if readErr != nil {
 			log.Warnf("t4: %s: partial segment %q: %v", what, key, readErr)
 		}
 		for _, e := range entries {
-			if e.Sequence() < afterSeq || (e.Sequence() == afterSeq && boundary == nil) {
-				continue // already covered by checkpoint / local WAL
+			seq := e.Sequence()
+			if seq >= cutoff[sg.term] {
+				continue // superseded by a higher-term entry at this sequence
 			}
-			if e.Sequence() >= termCutoff {
-				continue // superseded by a higher-term entry at this revision
-			}
-			all = append(all, *e)
-		}
-	}
-
-	// Ensure deterministic order and resolve same-revision duplicates by
-	// keeping the highest-term entry at each revision.
-	sort.Slice(all, func(i, j int) bool {
-		if all[i].Sequence() != all[j].Sequence() {
-			return all[i].Sequence() < all[j].Sequence()
-		}
-		return all[i].Term < all[j].Term
-	})
-	merged := make([]wal.Entry, 0, len(all))
-	for _, e := range all {
-		if n := len(merged); n > 0 && merged[n-1].Sequence() == e.Sequence() {
-			if e.Term >= merged[n-1].Term {
-				merged[n-1] = e
-			}
-			continue
-		}
-		merged = append(merged, e)
-	}
-
-	if boundary != nil && afterSeq > 0 {
-		if len(merged) > 0 && merged[0].Sequence() == afterSeq {
-			if t := merged[0].Term; t != boundary.term {
-				var newest uint64
-				for _, key := range keys {
-					term, _ := parseWALKey(key)
-					newest = max(newest, term)
+			if checkBoundary {
+				if seq < afterSeq {
+					continue
 				}
-				return nil, &divergedError{seq: afterSeq, local: boundary.term, remote: t, newest: newest}
+				checkBoundary = false
+				if seq == afterSeq {
+					if e.Term != boundary.term {
+						return &divergedError{seq: afterSeq, local: boundary.term, remote: e.Term, newest: newest}
+					}
+					continue
+				}
+				if afterSeq > boundary.coveredThrough {
+					return errBoundaryUnverified
+				}
 			}
-			merged = merged[1:]
-		} else if len(merged) > 0 && afterSeq > boundary.coveredThrough {
-			return nil, errBoundaryUnverified
+			if seq < expected {
+				continue // already applied, or a copy of an entry passed on
+			}
+			if seq > expected {
+				// Fail closed on holes: a missing sequence means we likely
+				// raced WAL GC and must restore from a fresher checkpoint.
+				if err := flush(); err != nil {
+					return err
+				}
+				return fmt.Errorf("%s: missing sequence(s): expected %d got %d", what, expected, seq)
+			}
+			chunk = append(chunk, *e)
+			chunkSize += e.MemSize()
+			expected++
+			if chunkSize >= replayChunkBytes {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
 		}
 	}
-	if len(merged) == 0 {
-		return nil, nil
-	}
-
-	// Fail closed on holes: a missing sequence means we likely raced WAL GC
-	// during bootstrap/resync and must restore from a fresher checkpoint.
-	expected := afterSeq + 1
-	for _, e := range merged {
-		if e.Sequence() != expected {
-			return nil, fmt.Errorf("%s: missing sequence(s): expected %d got %d", what, expected, e.Sequence())
-		}
-		expected++
-	}
-	return merged, nil
+	return flush()
 }
+
+// replayChunkBytes is roughly how much of the entries' keys and values
+// mergeWALSegments hands apply at once. A variable for tests.
+var replayChunkBytes = 64 << 20
 
 // walTermCutoffs returns a map from term to the minimum first sequence of any
 // segment whose term is strictly greater. Entries from a given term at
