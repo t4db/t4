@@ -132,11 +132,15 @@ T4 already does:
 
 - **Only committed entries are uploaded,** so every segment either leader
   writes has the same bytes for the same sequence.
-- **Segment keys carry the writer's term** (`wal/<term>/<firstSeq>`), and the
-  uploader names segments with its Raft term. When segments of two terms
-  overlap, replay takes the newer term from its first sequence on
-  (`walTermCutoffs`, `wal_replay.go`). Here the overlap has identical
-  entries, so either choice is correct.
+- **Segments are named by their sequence range,**
+  `rwal/<firstSeq>-<lastSeq>`, not by term. Replay takes the union of all
+  segments, and an overlap is just a duplicate. Lock mode's layout
+  (`wal/<term>/<firstSeq>`) would be wrong here: replay skips a term's
+  entries from the first sequence of any later term (`walTermCutoffs`),
+  which resolves divergent histories but, with leaders that overlap, makes
+  holes. A deposed leader's late upload of `[1..1]` in term 2 cuts term 1's
+  `[1..2]` at 1, after the term 3 leader saw 2 covered and started its
+  uploads at 3. The model below finds this.
 - **`manifest/latest` only moves forward, by sequence.** Lock mode orders
   manifests by term first (`WriteManifest`), because a deposed lock mode
   leader may have applied entries the next leader never saw. In Raft mode
@@ -147,9 +151,11 @@ T4 already does:
   manifest at sequence 800. A node bootstrapping from that manifest would
   find the WAL from 800 to 900 gone.
 - **Garbage collection follows a successful manifest write** of the same
-  checkpoint (`maybeCheckpoint` skips GC when `runCheckpoint` fails), and so
-  never deletes WAL after the sequence `manifest/latest` names. The leader
-  also confirms it still leads with a read index before deleting anything.
+  checkpoint (`maybeCheckpoint` skips GC when `runCheckpoint` fails), and
+  deletes a segment only when its last sequence is at or below that
+  checkpoint. The key carries the last sequence, so GC needs no guess from
+  the next key, as `GCSegments` makes today. The leader also confirms it
+  still leads with a read index before deleting anything.
 
 A new leader starts uploading from the last sequence in object storage,
 which it reads at election. It has every committed entry after that in its
@@ -208,12 +214,14 @@ policy from #448 (learners first, then voters), is a later phase.
 
 ## Verification
 
-- **The S3 handoff model:** a small TLA+ model of two leaders' overlapping
-  uploads, manifest writes and GC, with the property that restoring
-  `manifest/latest` and replaying the WAL after it yields a prefix of the
-  committed log with no gap. It is the one part where T4 code, not the
-  library, carries the argument, and the manifest ordering above is the
-  kind of mistake it should catch.
+- **The object-storage model**
+  ([`specs/tla/raftobject`](../../specs/tla/raftobject/README.md)): leaders
+  that overlap forever (the worst case), uploads, checkpoints, manifest
+  writes, GC and Raft log compaction. Property: restoring `manifest/latest`
+  finds its checkpoint and the WAL after it has no hole. It is the one part
+  where T4 code, not the library, carries the argument. It holds with
+  range keys and sequence-ordered manifests, and fails with either of lock
+  mode's choices (term cutoffs, term-ordered manifests).
 - **Go tests,** in-process clusters with `Consensus: "raft"`:
   - **object storage blackholed for 2 minutes:** writes and linearizable reads
     keep succeeding, and uploads catch up afterwards;
@@ -245,9 +253,6 @@ policy from #448 (learners first, then voters), is a later phase.
 
 ## Open questions
 
-- **Segment term vs entry term:** a new leader uploads entries proposed
-  under earlier terms in a segment named with its own term. Replay must not
-  reject an entry whose term is below its segment's.
 - **Converting a lock mode cluster:** start Raft from the latest checkpoint
   and WAL at a clean shutdown, or leave it to backup and restore?
 - **`ReadOnlyLeaseBased`:** worth offering for read latency, given it brings
