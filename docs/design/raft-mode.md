@@ -25,7 +25,7 @@ uses it. Lock mode stays the default and its code paths are untouched.
 | Object storage outage | Writes stop after 4–58 s | Writes and reads continue; uploads queue |
 | Leader dies | An in-sync follower takes over in ~1.5 s (~1 s at 100 ms heartbeats) | A new leader in ~1–2 election timeouts (default 1 s) |
 | Nodes lost | Writes continue down to one node | Writes need a majority: 3 nodes tolerate 1, 5 tolerate 2 |
-| Members | Anyone who connects | Listed in `InitialCluster` |
+| Members | Anyone who connects | Automatic: nodes join through object storage, as in lock mode |
 | Snapshots for lagging nodes | S3 checkpoint | The same S3 checkpoint |
 
 ## Design
@@ -194,18 +194,37 @@ stores the applied index with the data.
 
 ### Membership
 
-Version 1 is static. `InitialCluster` lists `nodeID=peerAddr` for each
-member; Raft IDs are a 64-bit hash of the node ID. Changing the set means
-restarting with a new list, which is only safe while a majority of the old
-set is in the new one; the operations guide says so.
+Membership is automatic, with no member list in the configuration, as in
+#448. It is in the Raft log: each change is a Raft membership change, one
+at a time, so the policy below only decides what to propose and Raft keeps
+every change safe.
 
-A `cluster` object in object storage records `{mode: raft, members}` on
-first start. A lock mode node refuses to open a store that has it, and a
-Raft mode node refuses a store whose `leader-lock` is held. Two modes never
-write the same store.
+- **Founding.** A node with an empty Raft log reads `raft/cluster` in object
+  storage. If there is none, it creates it with a conditional write and
+  founds the cluster as its only voter; its membership is the first log
+  entry, so every node that joins later learns it from the log. If several
+  nodes start at once, the conditional write picks one.
+- **Joining.** Any other node asks the members the record lists to add it
+  (a `Join` call on the peer Raft service; a member that does not lead
+  passes it to the leader). The leader adds it as a learner, with its name
+  and peer address in the change, and replicates the log to it.
+- **Promotion.** The leader promotes a learner whose log holds what was
+  committed a tick (5 s) earlier, up to 5 voters.
+- **Removal.** The leader removes a member it has not heard from for
+  5 minutes, never going below 3 voters. A removed node that comes back
+  hears no leader, asks to join again and catches up from its own log.
+- **Identity.** A node gets a random Raft ID the first time it starts,
+  saved in its Raft log. One that comes back without its log is therefore a
+  new member: as the old one it could vote again in a term it already voted
+  in, and the leader would believe it holds entries it lost (the Raft
+  library panics on that). The leader removes the old incarnation, found by
+  its node name, before adding the new one.
 
-Adding and removing members through Raft configuration changes, with the
-policy from #448 (learners first, then voters), is a later phase.
+The leader rewrites `raft/cluster` after each change: it is only where
+joiners find members, and may lag the log. Its presence marks the store as
+Raft mode's: a lock mode node refuses to open a store that has it, and a
+Raft mode node refuses a store with a `leader-lock` or, without
+`raft/cluster`, a checkpoint manifest. Two modes never write the same store.
 
 ## What gets worse
 
@@ -216,15 +235,14 @@ policy from #448 (learners first, then voters), is a later phase.
 - **Two fsyncs per batch on the leader:** the Raft log, then Pebble. The T4
   WAL write after commit needs no fsync, because the Raft log is the durable
   copy. Measured in phase 2 against lock mode.
-- **Bootstrapping needs every member listed** up front, until phase 6.
 - **A lagging follower needs object storage** to catch up past the leader's
   compacted log. Up-to-date followers do not.
 
 ## Configuration
 
 - `Consensus`: `lock` (default) or `raft`. CLI `--consensus`.
-- `InitialCluster`: required in Raft mode. CLI
-  `--initial-cluster n1=10.0.0.1:3380,n2=...`.
+- `ObjectStore` and a unique, stable `NodeID`: required in Raft mode, as for
+  lock mode clusters. Nothing lists the members.
 - `RaftTick`, `RaftElectionTicks`: tuning.
 - Rejected in Raft mode, with an error naming the setting:
   `FollowerWaitMode`, `LeaderWatchInterval`, `HeartbeatInterval`,
@@ -259,15 +277,17 @@ policy from #448 (learners first, then voters), is a later phase.
 
 1. **This document,** then the S3 handoff model.
 2. **Raft core:** the Raft log store, transport and Ready loop, proposing
-   opaque bytes on a static 3-node cluster. Not wired to writes.
+   opaque bytes. Not wired to writes.
 3. **Writes:** propose, apply, revisions and sequences, the empty-entry gate,
    losing leadership, forwarding to the Raft leader.
-4. **Reads:** read index, lease keepalives, the lease expiry loop.
-5. **Object storage:** leader-only jobs, snapshot as checkpoint, Raft log
-   compaction, the `cluster` object.
-6. **Tests in CI:** robustness, Jepsen and conformance in Raft mode, nightly
+4. **Membership:** founding and joining through `raft/cluster`, promotion,
+   removal, the mode guard.
+5. **Reads:** read index, lease keepalives, the lease expiry loop.
+6. **Object storage:** leader-only jobs, snapshot as checkpoint, Raft log
+   compaction.
+7. **Tests in CI:** robustness, Jepsen and conformance in Raft mode, nightly
    first.
-7. **Later:** membership changes, converting a lock mode cluster, a t4pg flag.
+8. **Later:** converting a lock mode cluster, a t4pg flag.
 
 ## Open questions
 
