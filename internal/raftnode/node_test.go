@@ -222,13 +222,19 @@ func TestClusterCommitsInOrder(t *testing.T) {
 	c := newCluster(t, 3)
 	c.leader()
 	var want []string
-	for i, m := range c.members {
-		// Through a follower too: Raft forwards proposals to the leader.
+	for i := range 3 {
 		vs := values(fmt.Sprintf("m%d-", i), 30)
-		c.propose(m, vs...)
+		c.propose(c.leader(), vs...)
 		want = append(want, vs...)
 	}
 	c.waitApplied(want, c.members...)
+	for _, m := range c.members {
+		if m != c.leader() {
+			if err := m.node.Load().Propose(context.Background(), []byte("x")); !errors.Is(err, raft.ErrProposalDropped) {
+				t.Fatalf("a follower's proposal: %v, want it dropped", err)
+			}
+		}
+	}
 }
 
 func TestLeaderFailoverAndRestart(t *testing.T) {
@@ -260,7 +266,7 @@ func TestLeaderFailoverAndRestart(t *testing.T) {
 	c.start(old)
 	c.waitApplied(all, old)
 	more := values("c", 5)
-	c.propose(old, more...)
+	c.propose(c.leader(), more...)
 	c.waitApplied(append(all, more...), c.members...)
 }
 

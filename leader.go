@@ -429,6 +429,9 @@ func (n *Node) watchLoop(ctx context.Context, lock *election.Lock, term uint64) 
 // when a follower forwards a write. Dispatches to the appropriate Node method.
 // Since HandleForward runs on the leader, all write methods execute directly.
 func (n *Node) HandleForward(ctx context.Context, req *peer.ForwardRequest) (*peer.ForwardResponse, error) {
+	if err := n.raftForwardCheck(); err != nil {
+		return nil, err
+	}
 	if testhook.V1Leader.Load() {
 		if err := v1ForwardSupported(req); err != nil {
 			return nil, err
@@ -613,33 +616,9 @@ func (n *Node) commitLoop(ctx context.Context) {
 	defer func() {
 		// Fence the node first so new writers fail fast.
 		n.closed.Store(true)
-
-		// Drain requests immediately to free queue slots. This unblocks writers
-		// that might be stuck on n.writeC <- req while holding n.mu.
-	drain:
-		for {
-			select {
-			case req := <-n.writeC:
-				n.finish(req, ErrClosed)
-			default:
-				break drain
-			}
-		}
-
-		// Wait for any writer currently in the critical section (between closed
-		// check and queue send) to finish, then perform a final drain pass.
-		n.mu.Lock()
-		n.mu.Unlock() //nolint:staticcheck // SA2001: intentional memory barrier, not a mistake
-		for {
-			select {
-			case req := <-n.writeC:
-				n.finish(req, ErrClosed)
-			default:
-				if fatalErr != nil {
-					n.stopOnFatalCommitError(fatalErr)
-				}
-				return
-			}
+		n.failQueuedWrites()
+		if fatalErr != nil {
+			n.stopOnFatalCommitError(fatalErr)
 		}
 	}()
 
@@ -829,6 +808,35 @@ func (n *Node) commitLoop(ctx context.Context) {
 			// Stop accepting writes immediately; the defer fences the node
 			// and stops it so followers, or the orchestrator, take over.
 			fatalErr = err
+			return
+		}
+	}
+}
+
+// failQueuedWrites finishes every queued write with ErrClosed, once the
+// node is marked closed and its commit loop no longer takes them.
+func (n *Node) failQueuedWrites() {
+	// Drain requests immediately to free queue slots. This unblocks writers
+	// that might be stuck on n.writeC <- req while holding n.mu.
+drain:
+	for {
+		select {
+		case req := <-n.writeC:
+			n.finish(req, ErrClosed)
+		default:
+			break drain
+		}
+	}
+
+	// Wait for any writer currently in the critical section (between closed
+	// check and queue send) to finish, then perform a final drain pass.
+	n.mu.Lock()
+	n.mu.Unlock() //nolint:staticcheck // SA2001: intentional memory barrier, not a mistake
+	for {
+		select {
+		case req := <-n.writeC:
+			n.finish(req, ErrClosed)
+		default:
 			return
 		}
 	}

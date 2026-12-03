@@ -321,6 +321,12 @@ type Node struct {
 	// Only used when the node is leader or single.
 	writeC chan *writeReq
 
+	// raft is set in Raft mode (Config.Consensus).
+	raft *raftState
+	// proposedSeq is, on a Raft leader, the sequence its next proposal
+	// follows: what is applied plus what it has in flight. Guarded by mu.
+	proposedSeq int64
+
 	// leader-only
 	peerSrv  *peer.Server
 	peerLis  net.Listener
@@ -533,6 +539,16 @@ func Open(cfg Config) (*Node, error) {
 	}
 	if cfg.HeartbeatInterval < minHeartbeatInterval || cfg.HeartbeatInterval > heartbeatInterval {
 		return nil, fmt.Errorf("t4: HeartbeatInterval %v is outside %v to %v", cfg.HeartbeatInterval, minHeartbeatInterval, heartbeatInterval)
+	}
+
+	switch cfg.Consensus {
+	case ConsensusLock:
+	case ConsensusRaft:
+		if err := checkRaftConfig(&cfg); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("t4: unknown Consensus %q", cfg.Consensus)
 	}
 
 	log := cfg.Logger
@@ -1034,6 +1050,23 @@ func Open(cfg Config) (*Node, error) {
 	}
 
 	// ── Determine role ───────────────────────────────────────────────────────
+	if cfg.Consensus == ConsensusRaft {
+		if err := n.startRaft(); err != nil {
+			bgCancel()
+			_ = w.Close()
+			_ = db.Close()
+			return nil, err
+		}
+		n.bgWg.Add(1)
+		go func() { defer n.bgWg.Done(); n.raftCommitLoop(bgCtx) }()
+		close(n.metaGenesisDone)
+		n.updateMetrics()
+		metrics.SetDBSizeFunc(func() (uint64, bool) {
+			size, err := n.DBSize()
+			return uint64(size), err == nil
+		})
+		return n, nil
+	}
 	if cfg.PeerListenAddr == "" || cfg.ObjectStore == nil {
 		n.renewals.startTerm(time.Now())
 		n.storeRole(roleSingle)
@@ -1301,18 +1334,22 @@ func (n *Node) Close() error {
 		//      acknowledged to clients. Touching the lock here turns those
 		//      entries into a fence (election.TakeOver backs off candidates
 		//      whose committedRev is below the lock's value).
-		switch role {
-		case roleFollower:
+		switch {
+		case n.raft != nil:
+		case role == roleFollower:
 			if peerCli != nil {
 				gCtx, gCancel := context.WithTimeout(context.Background(), 3*time.Second)
 				peerCli.GoodBye(gCtx)
 				gCancel()
 			}
-		case roleLeader:
+		case role == roleLeader:
 			n.gracefulLeaderShutdown(peerSrv)
 		}
 
 		n.cancelBg()
+		if n.raft != nil && n.raft.node != nil {
+			n.stopRaft()
+		}
 		if cli := n.leaderCli.Load(); cli != nil {
 			cli.Close()
 		}
