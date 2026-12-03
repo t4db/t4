@@ -65,32 +65,50 @@ and configuration changes carry no T4 entries.
 
 The leader still assigns revisions when it prepares a write (`writes.go`,
 `n.pending`), so conditions, `prevKV` and Txn results are computed exactly
-as today and a forwarded write returns the same response. This is correct
-because:
+as today and a forwarded write returns the same response. It prepares each
+write on what it has applied plus the writes it has in flight, and that
+state ends at a known sequence: the entry's **base**. A Raft entry carries
+its base, and every node applies it only if its own last applied sequence
+equals the base, and skips it otherwise. A skipped entry was prepared on a
+state the log never reached:
 
-- During its term a leader's log only grows, and its proposals are appended
-  in the order it prepared them.
-- A new leader accepts writes only after it has applied the empty entry it
-  appended on election. Raft commits that entry only with every earlier
-  entry, so by then the leader's state includes everything committed before
-  its term, and `nextRev` starts from it.
+- a write a deposed leader queued before it learned it was deposed;
+- a write queued behind a proposal Raft dropped (`ErrProposalDropped`, for
+  example during a leadership transfer).
 
-Apply checks that each revision-consuming entry is `currentRev + 1` and
-stops the node otherwise: it would mean this argument is wrong.
+The decision depends on the log alone, so every node skips the same
+entries. Equal bases mean the entry is applied to exactly the state it was
+prepared on, so its revisions and conditions hold. Apply still checks that
+each revision-consuming entry is `currentRev + 1`, and stops the node
+otherwise: that would mean this argument is wrong.
 
-Sequences (`wal.Entry.ID`) are assigned at apply, `lastSeq + 1` onward. They
-are the same on every node because every node applies the same entries in
-the same order. Pebble records the last applied Raft index in the same
-batch as the data, so a restarted node resumes applying where it stopped.
+A leader takes writes only once:
+
+- it has applied the empty entry it appended on election. Raft commits that
+  entry only with every earlier entry, so its state includes everything
+  committed before its term, and a proposal of an earlier term it has not
+  seen applied never will be;
+- every write it had queued is finished, applied or skipped.
+
+It then prepares from what is applied (`nextRev`, and the next base). It
+does the same when one of its own entries is skipped: the writes queued
+behind it are skipped too.
+
+Sequences (`wal.Entry.ID`) are assigned at apply, base + 1 onward. They are
+the same on every node because every node applies the same entries in the
+same order. Pebble records the last applied Raft index in the same batch as
+the data, so a restarted node resumes applying where it stopped.
 
 ### Losing leadership
 
 When Raft reports that this node is no longer leader, writes it proposed
 and has not seen applied fail with `ErrTimeout`: they may still commit
 under the next leader, so their outcome is unknown, as for a forwarded write
-that timed out today. The node clears `pending`, resets `nextRev` to its
-applied revision and becomes a follower. It does not stop, unlike a lock
-mode leader that loses its lock.
+that timed out today. Writes it had not proposed yet fail with `ErrNoLeader`:
+Raft refuses proposals on a follower (proposal forwarding is off, since a
+proposal carries what its leader prepared). The node becomes a follower and
+forwards writes to the new leader. It does not stop, unlike a lock mode
+leader that loses its lock.
 
 ### Transport
 
