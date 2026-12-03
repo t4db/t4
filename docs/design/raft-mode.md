@@ -1,0 +1,254 @@
+# Raft mode: commits by a majority, object storage off the write path
+
+Status: proposal.
+
+Today a T4 leader holds a lock in object storage and stops serving once it
+can no longer renew it. An object-storage outage therefore stops writes:
+after 58 s if every follower was connected (slow renewal, the default
+`LeaderWatchInterval` of 20 s), after 4 s otherwise. This document proposes
+a second mode, chosen per cluster with `Consensus: "raft"`, in which
+[go.etcd.io/raft](https://github.com/etcd-io/raft) elects the leader and
+commits writes on a majority of nodes. Object storage keeps every job it
+has today except deciding who leads.
+
+What the phases below add up to: a Raft log and transport inside T4, with
+T4's WAL, Pebble state, checkpoints and S3 layout downstream of it. The
+consensus part is not ours: it is etcd's Raft library, used the way etcd
+uses it. Lock mode stays the default and its code paths are untouched.
+
+## What changes for users
+
+| | Lock mode (default) | Raft mode |
+|---|---|---|
+| Who decides the leader | The lock in object storage | A majority vote |
+| A write is committed when | The leader and the follower wait mode agree (`quorum`: half the connected followers), or object storage has it | A majority of the configured members has it on disk |
+| Object storage outage | Writes stop after 4–58 s | Writes and reads continue; uploads queue |
+| Leader dies | An in-sync follower takes over in ~1.5 s (~1 s at 100 ms heartbeats) | A new leader in ~1–2 election timeouts (default 1 s) |
+| Nodes lost | Writes continue down to one node | Writes need a majority: 3 nodes tolerate 1, 5 tolerate 2 |
+| Members | Anyone who connects | Listed in `InitialCluster` |
+| Snapshots for lagging nodes | S3 checkpoint | The same S3 checkpoint |
+
+## Design
+
+### Where Raft sits
+
+```
+Put/Txn ──► leader: prepare (revision assigned, as today) ──► batch ──► Propose
+follower: forward to the leader (HandleForward, as today)
+
+Ready loop:  save entries + HardState to the Raft log (one synced batch)
+             send messages over the peer gRPC server
+             apply committed entries ──► T4 WAL ──► Pebble ──► answer waiters
+```
+
+Everything below "apply" is today's code: the same WAL format, the same
+Pebble schema, the same uploader, checkpoints and S3 keys. Because only
+committed entries are applied, the T4 WAL, Pebble and object storage never
+hold an entry that may be rolled back. In lock mode that guarantee comes
+from the fence and the Visible marks; in Raft mode it comes from applying
+only what Raft reports committed.
+
+### The Raft log
+
+A separate Pebble instance in `<data-dir>/raft` holds Raft entries and the
+HardState and implements `raft.Storage`. Each `Ready` is written as one
+synced Pebble batch before its messages are sent, as the library requires.
+Pebble gives us suffix truncation (a follower's uncommitted tail replaced by
+the leader's), which T4's append-only segment WAL does not have and should
+not grow.
+
+A Raft entry carries one T4 batch: the `wal.Entry` list the commit loop
+built, in the WAL's own encoding. Empty entries (a new leader's first entry)
+and configuration changes carry no T4 entries.
+
+### Revisions and sequences
+
+The leader still assigns revisions when it prepares a write (`writes.go`,
+`n.pending`), so conditions, `prevKV` and Txn results are computed exactly
+as today and a forwarded write returns the same response. This is correct
+because:
+
+- During its term a leader's log only grows, and its proposals are appended
+  in the order it prepared them.
+- A new leader accepts writes only after it has applied the empty entry it
+  appended on election. Raft commits that entry only with every earlier
+  entry, so by then the leader's state includes everything committed before
+  its term, and `nextRev` starts from it.
+
+Apply checks that each revision-consuming entry is `currentRev + 1` and
+stops the node otherwise: it would mean this argument is wrong.
+
+Sequences (`wal.Entry.ID`) are assigned at apply, `lastSeq + 1` onward. They
+are the same on every node because every node applies the same entries in
+the same order. Pebble records the last applied Raft index in the same
+batch as the data, so a restarted node resumes applying where it stopped.
+
+### Losing leadership
+
+When Raft reports that this node is no longer leader, writes it proposed
+and has not seen applied fail with `ErrTimeout`: they may still commit
+under the next leader, so their outcome is unknown, as for a forwarded write
+that timed out today. The node clears `pending`, resets `nextRev` to its
+applied revision and becomes a follower. It does not stop, unlike a lock
+mode leader that loses its lock.
+
+### Transport
+
+A `Raft` stream on the existing peer gRPC server carries
+marshalled `raftpb.Message`s, with the same listener, TLS and `t4-bin`
+codec. Messages are marshalled inside the Ready loop, as the library
+requires. A failed send calls `ReportUnreachable`.
+
+### Settings
+
+- `CheckQuorum`: a leader that has not heard a majority for an election
+  timeout steps down. This bounds how long a deposed leader believes it
+  leads (see object storage below).
+- `PreVote`: a node that was partitioned does not disrupt the cluster when
+  it returns.
+- Tick 100 ms, election timeout 10 ticks, heartbeat 1 tick. Configurable as
+  `RaftTick` and `RaftElectionTicks`.
+- `ReadOnlySafe`: reads are confirmed by a heartbeat round, not by a clock
+  lease.
+
+### Reads
+
+A linearizable read on any node asks Raft for a read index (`ReadIndex`)
+and waits until it has applied that far. Concurrent reads share one round.
+This replaces `checkLease` and `ForwardGetRevision` for reads. Client lease
+keepalives and the etcd lease expiry loop run on the Raft leader and are
+confirmed the same way.
+
+### Object storage
+
+The Raft leader runs the object-storage jobs: WAL segment upload,
+checkpoints, the manifest, and garbage collection. Commits never wait for
+them; during an outage sealed segments queue on the leader's disk, as the
+operations guide describes.
+
+A deposed leader can keep running these jobs until `CheckQuorum` stops it,
+about one election timeout. The jobs are safe to overlap because of what
+T4 already does:
+
+- **Only committed entries are uploaded,** so every segment either leader
+  writes has the same bytes for the same sequence.
+- **Segment keys carry the writer's term** (`wal/<term>/<firstSeq>`), and the
+  uploader names segments with its Raft term. When segments of two terms
+  overlap, replay takes the newer term from its first sequence on
+  (`walTermCutoffs`, `wal_replay.go`). Here the overlap has identical
+  entries, so either choice is correct.
+- **`manifest/latest` only moves forward, by sequence.** Lock mode orders
+  manifests by term first (`WriteManifest`), because a deposed lock mode
+  leader may have applied entries the next leader never saw. In Raft mode
+  every applied entry is committed and has the same sequence on every node,
+  so the order is the sequence alone. Ordering by term would be wrong here:
+  a deposed leader may checkpoint at sequence 900 and delete the WAL below
+  it, and the new leader, still applying, may then write a newer-term
+  manifest at sequence 800. A node bootstrapping from that manifest would
+  find the WAL from 800 to 900 gone.
+- **Garbage collection follows a successful manifest write** of the same
+  checkpoint (`maybeCheckpoint` skips GC when `runCheckpoint` fails), and so
+  never deletes WAL after the sequence `manifest/latest` names. The leader
+  also confirms it still leads with a read index before deleting anything.
+
+A new leader starts uploading from the last sequence in object storage,
+which it reads at election. It has every committed entry after that in its
+Raft log, because a node compacts its Raft log only up to a checkpoint that
+object storage holds.
+
+### Snapshots are checkpoints
+
+A Raft snapshot names a checkpoint in object storage: its manifest key,
+last sequence and Raft index. A follower that has fallen behind the
+leader's log restores that checkpoint from object storage
+(`restoreManifest`, as a follower resync does today) and continues from the
+log. No node streams its database to another.
+
+Each node compacts its Raft log up to the latest checkpoint whose upload has
+finished. The checkpoint records the Raft index it covers, because Pebble
+stores the applied index with the data.
+
+### Membership
+
+Version 1 is static. `InitialCluster` lists `nodeID=peerAddr` for each
+member; Raft IDs are a 64-bit hash of the node ID. Changing the set means
+restarting with a new list, which is only safe while a majority of the old
+set is in the new one; the operations guide says so.
+
+A `cluster` object in object storage records `{mode: raft, members}` on
+first start. A lock mode node refuses to open a store that has it, and a
+Raft mode node refuses a store whose `leader-lock` is held. Two modes never
+write the same store.
+
+Adding and removing members through Raft configuration changes, with the
+policy from #448 (learners first, then voters), is a later phase.
+
+## What gets worse
+
+- **Availability below a majority.** A 3-node lock mode cluster keeps taking
+  writes with one node left; Raft mode needs two. Raft mode suits clusters
+  of 3 or 5 that must survive object storage outages; lock mode suits
+  clusters that must survive losing all but one node.
+- **Two fsyncs per batch on the leader:** the Raft log, then Pebble. The T4
+  WAL write after commit needs no fsync, because the Raft log is the durable
+  copy. Measured in phase 2 against lock mode.
+- **Bootstrapping needs every member listed** up front, until phase 6.
+- **A lagging follower needs object storage** to catch up past the leader's
+  compacted log. Up-to-date followers do not.
+
+## Configuration
+
+- `Consensus`: `lock` (default) or `raft`. CLI `--consensus`.
+- `InitialCluster`: required in Raft mode. CLI
+  `--initial-cluster n1=10.0.0.1:3380,n2=...`.
+- `RaftTick`, `RaftElectionTicks`: tuning.
+- Rejected in Raft mode, with an error naming the setting:
+  `FollowerWaitMode`, `LeaderWatchInterval`, `HeartbeatInterval`,
+  `WALSyncUpload`. They configure the lock.
+
+## Verification
+
+- **The S3 handoff model:** a small TLA+ model of two leaders' overlapping
+  uploads, manifest writes and GC, with the property that restoring
+  `manifest/latest` and replaying the WAL after it yields a prefix of the
+  committed log with no gap. It is the one part where T4 code, not the
+  library, carries the argument, and the manifest ordering above is the
+  kind of mistake it should catch.
+- **Go tests,** in-process clusters with `Consensus: "raft"`:
+  - **object storage blackholed for 2 minutes:** writes and linearizable reads
+    keep succeeding, and uploads catch up afterwards;
+  - leader kill: a new leader within ~2 s, no acknowledged write lost;
+  - minority partition: the minority refuses writes and linearizable reads;
+  - all nodes restart: state comes back from the Raft log and Pebble;
+  - a wiped node rejoins from a checkpoint snapshot;
+  - the `raft.Storage` contract (truncation, `Term(FirstIndex-1)`,
+    `ErrCompacted`, restart).
+- **Robustness and Jepsen** with a `--consensus raft` flag: every workload
+  with kill, partition-halves, partition-s3 and pause-leader. Under
+  partition-s3 the expectation changes from "stalls, stays correct" to "no
+  stall".
+- **etcd conformance, etcddiff and the k8s smoke test** in Raft mode.
+
+## Plan
+
+1. **This document,** then the S3 handoff model.
+2. **Raft core:** the Raft log store, transport and Ready loop, proposing
+   opaque bytes on a static 3-node cluster. Not wired to writes.
+3. **Writes:** propose, apply, revisions and sequences, the empty-entry gate,
+   losing leadership, forwarding to the Raft leader.
+4. **Reads:** read index, lease keepalives, the lease expiry loop.
+5. **Object storage:** leader-only jobs, snapshot as checkpoint, Raft log
+   compaction, the `cluster` object.
+6. **Tests in CI:** robustness, Jepsen and conformance in Raft mode, nightly
+   first.
+7. **Later:** membership changes, converting a lock mode cluster, a t4pg flag.
+
+## Open questions
+
+- **Segment term vs entry term:** a new leader uploads entries proposed
+  under earlier terms in a segment named with its own term. Replay must not
+  reject an entry whose term is below its segment's.
+- **Converting a lock mode cluster:** start Raft from the latest checkpoint
+  and WAL at a clean shutdown, or leave it to backup and restore?
+- **`ReadOnlyLeaseBased`:** worth offering for read latency, given it brings
+  back a clock assumption?
