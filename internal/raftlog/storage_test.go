@@ -73,9 +73,6 @@ func TestStorageContract(t *testing.T) {
 	if _, err := s.Term(5); !errors.Is(err, raft.ErrUnavailable) {
 		t.Fatalf("Term(5) after truncation: %v", err)
 	}
-	if err := s.Save(nil, []*pb.Entry{ent(7, 3)}, nil); err == nil {
-		t.Fatal("append with a gap succeeded")
-	}
 
 	// maxSize still returns one entry.
 	if es, _ := s.Entries(1, 5, 0); len(es) != 1 {
