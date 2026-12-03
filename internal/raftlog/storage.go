@@ -69,7 +69,7 @@ func (s *Storage) load(voters []uint64) error {
 	case err != nil:
 		return err
 	}
-	if err := s.MemoryStorage.ApplySnapshot(snap); err != nil {
+	if err := s.ApplySnapshot(snap); err != nil {
 		return err
 	}
 	hs := &pb.HardState{}
@@ -150,7 +150,7 @@ func (s *Storage) Save(hs *pb.HardState, ents []*pb.Entry, snap *pb.Snapshot) er
 		return fmt.Errorf("raftlog: save: %w", err)
 	}
 	if !raft.IsEmptySnap(snap) {
-		if err := s.MemoryStorage.ApplySnapshot(snap); err != nil {
+		if err := s.ApplySnapshot(snap); err != nil {
 			return err
 		}
 	}
