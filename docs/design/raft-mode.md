@@ -132,10 +132,19 @@ requires. A failed send calls `ReportUnreachable`.
 ### Reads
 
 A linearizable read on any node asks Raft for a read index (`ReadIndex`)
-and waits until it has applied that far. Concurrent reads share one round.
-This replaces `checkLease` and `ForwardGetRevision` for reads. Client lease
-keepalives and the etcd lease expiry loop run on the Raft leader and are
-confirmed the same way.
+and waits until it has applied that far. Concurrent reads share one round;
+a read that arrives while a round is out waits for the next, which starts
+after it. Writes, compactions and meta writes are all in the log, so the
+one wait covers reads of revisions, of past revisions and of the meta
+keyspace. This replaces `checkLease`, `ForwardGetRevision` and
+`ForwardGetSequence` for reads.
+
+Client lease keepalives and the etcd lease expiry loop run on the Raft
+leader, which confirms it still leads with a read index before answering
+from its in-memory renewals. A new leader counts every lease as renewed one
+election timeout after it starts, as etcd does on promotion: the previous
+leader may have acknowledged renewals until `CheckQuorum` made it step
+down, at most that long.
 
 ### Object storage
 
