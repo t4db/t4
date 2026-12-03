@@ -167,6 +167,41 @@ func TestCompactReclaimsTxnWrittenVersions(t *testing.T) {
 	}
 }
 
+// TestCompactReclaimsChainsThroughTxns: keys written together by several
+// transactions are walked back one revision at a time for all keys at once
+// (#469). The walk meets revisions holding several of its keys, some of them,
+// or only versions already reclaimed, and stops at each key's chain end. A
+// key the later txns did not touch keeps its only version.
+func TestCompactReclaimsChainsThroughTxns(t *testing.T) {
+	s := openMem(t)
+	txn := func(rev int64, ops ...wal.TxnSubOp) wal.Entry {
+		return wal.Entry{Revision: rev, Term: 1, Op: wal.OpTxn, Value: wal.EncodeTxnOps(ops)}
+	}
+	put := func(key string, prev int64) wal.TxnSubOp {
+		if prev == 0 {
+			return wal.TxnSubOp{Op: wal.OpCreate, Key: key, Value: []byte("v"), CreateRevision: 1}
+		}
+		return wal.TxnSubOp{Op: wal.OpUpdate, Key: key, Value: []byte("v"), CreateRevision: 1, PrevRevision: prev}
+	}
+	apply(t, s, txn(1, put("a", 0), put("b", 0), put("c", 0), put("keep", 0)))
+	apply(t, s, updateEntry(2, "a", []byte("v"), 1, 1))
+	apply(t, s, txn(3, put("a", 2), put("b", 1), put("c", 1)))
+	apply(t, s, txn(4, put("b", 3), put("a", 3)))
+	apply(t, s, createEntry(5, "o1", []byte("v")))
+	// The first compaction keeps each key's newest version at or below 4 and
+	// removes the rest of the window: nothing is left below the anchors.
+	apply(t, s, compactEntry(5, 5))
+	apply(t, s, txn(6, put("c", 3), put("a", 4), put("b", 4)))
+	apply(t, s, createEntry(7, "o2", []byte("v")))
+	apply(t, s, compactEntry(7, 7))
+
+	for key, want := range map[string]int64{"a": 6, "b": 6, "c": 6, "keep": 1} {
+		if got := revisionsOf(t, s, key); !sameRevs(got, want) {
+			t.Fatalf("%s records: %v, want only %d", key, got, want)
+		}
+	}
+}
+
 // TestCompactReclaimsDeletedKeyRecords: a deletion below the watermark anchors
 // nothing — the key is absent there — so it is reclaimed along with the value
 // it deleted. It used to be retained as the key's newest record, so a workload

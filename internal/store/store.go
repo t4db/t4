@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"cmp"
+	"container/heap"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -926,22 +927,40 @@ func (s *Store) applyCompact(b *pebble.Batch, la *leaseApply, compactRev int64) 
 	// In steady state this is two lookups per key touched in the window: the
 	// previous anchor, then the already-reclaimed version below it. A store
 	// that accumulated history before this walk existed pays for the whole
-	// chain once. Each step deletes the record it read, so even a corrupt
-	// chain that points back at itself ends on the next lookup.
-	for key, rev := range link {
-		// A link at or above lo points at a version the scan above already
-		// took, so only the ones reaching below it have anything left to do.
-		for rev > 0 && rev < prevRev {
-			prev, found, err := reclaimVersion(b, la, leaseCur, key, rev)
-			if err != nil {
-				return err
-			}
-			if !found {
-				break
-			}
-			reclaimed++
-			rev = prev
+	// chain once.
+	//
+	// The walk goes one revision at a time, newest first. A link always
+	// points lower, so when a revision comes up every key whose chain reaches
+	// it is known, and a transaction's sub-ops are read once for all of them
+	// rather than once per key (#469). A link that does not point below the
+	// revision being walked is dropped, so even a corrupt chain ends.
+	want := map[int64][]string{}
+	revs := &revHeap{}
+	// A link at or above lo points at a version the scan above already took,
+	// so only the ones reaching below it have anything left to do.
+	below := prevRev
+	follow := func(key string, rev int64) {
+		if rev <= 0 || rev >= below {
+			return
 		}
+		if _, ok := want[rev]; !ok {
+			heap.Push(revs, rev)
+		}
+		want[rev] = append(want[rev], key)
+	}
+	for key, rev := range link {
+		follow(key, rev)
+	}
+	for revs.Len() > 0 {
+		rev := heap.Pop(revs).(int64)
+		keys := want[rev]
+		delete(want, rev)
+		below = rev
+		n, err := reclaimRevision(b, la, leaseCur, rev, keys, follow)
+		if err != nil {
+			return err
+		}
+		reclaimed += n
 	}
 
 	atomic.StoreInt64(&s.compactRev, compactRev)
@@ -949,10 +968,10 @@ func (s *Store) applyCompact(b *pebble.Batch, la *leaseApply, compactRev int64) 
 	return nil
 }
 
-// reclaimVersion deletes key's record at rev from b and returns that record's
-// PrevRevision, reporting found=false when the log holds no such record — the
-// end of the chain, because an earlier compaction already took it.
-func reclaimVersion(b *pebble.Batch, la *leaseApply, leaseCur map[string]int64, key string, rev int64) (int64, bool, error) {
+// reclaimRevision deletes the records at rev of the given keys and calls
+// follow with each one's PrevRevision. A key with no record there has reached
+// the end of its chain: an earlier compaction already took that version.
+func reclaimRevision(b *pebble.Batch, la *leaseApply, leaseCur map[string]int64, rev int64, keys []string, follow func(string, int64)) (int, error) {
 	lk := logKey(rev)
 	v, closer, err := b.Get(lk)
 	switch {
@@ -960,37 +979,64 @@ func reclaimVersion(b *pebble.Batch, la *leaseApply, leaseCur map[string]int64, 
 		defer func() { _ = closer.Close() }()
 		r, derr := decodeRecord(v)
 		if derr != nil {
-			return 0, false, fmt.Errorf("store: compact chain decode rev=%d: %w", rev, derr)
+			return 0, fmt.Errorf("store: compact chain decode rev=%d: %w", rev, derr)
 		}
 		// A revision holds either one record or a transaction's sub-ops, so a
-		// single-op record for another key means this one has nothing here.
-		if string(r.key) != key {
-			return 0, false, nil
+		// single-op record answers for every key.
+		if !slices.Contains(keys, string(r.key)) {
+			return 0, nil
 		}
-		return r.prevRevision, true, dropVersion(b, la, leaseCur, lk, key, r.lease)
+		follow(string(r.key), r.prevRevision)
+		return 1, dropVersion(b, la, leaseCur, lk, string(r.key), r.lease)
 	case !errors.Is(err, pebble.ErrNotFound):
-		return 0, false, fmt.Errorf("store: compact chain get rev=%d: %w", rev, err)
+		return 0, fmt.Errorf("store: compact chain get rev=%d: %w", rev, err)
 	}
 
 	// A version written by a transaction lives at logKeyWithSub(rev, sub),
 	// under a sub index the chain link does not carry, so it takes a scan of
-	// the revision to find.
+	// the revision to find; one scan serves every key.
 	iter, err := b.NewIter(&pebble.IterOptions{LowerBound: logKeyWithSub(rev, 0), UpperBound: logKey(rev + 1)})
 	if err != nil {
-		return 0, false, fmt.Errorf("store: compact chain iter rev=%d: %w", rev, err)
+		return 0, fmt.Errorf("store: compact chain iter rev=%d: %w", rev, err)
 	}
 	defer func() { _ = iter.Close() }()
-	for iter.First(); iter.Valid(); iter.Next() {
+	left := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		left[k] = struct{}{}
+	}
+	n := 0
+	for iter.First(); len(left) > 0 && iter.Valid(); iter.Next() {
 		r, derr := decodeRecord(iter.Value())
 		if derr != nil {
-			return 0, false, fmt.Errorf("store: compact chain decode rev=%d: %w", rev, derr)
+			return n, fmt.Errorf("store: compact chain decode rev=%d: %w", rev, derr)
 		}
-		if string(r.key) != key {
+		key := string(r.key)
+		if _, ok := left[key]; !ok {
 			continue
 		}
-		return r.prevRevision, true, dropVersion(b, la, leaseCur, iter.Key(), key, r.lease)
+		// Only a key's first record here is its version in the chain.
+		delete(left, key)
+		follow(key, r.prevRevision)
+		if err := dropVersion(b, la, leaseCur, iter.Key(), key, r.lease); err != nil {
+			return n, err
+		}
+		n++
 	}
-	return 0, false, iter.Error()
+	return n, iter.Error()
+}
+
+// revHeap is a max-heap of revisions.
+type revHeap []int64
+
+func (h revHeap) Len() int            { return len(h) }
+func (h revHeap) Less(i, j int) bool  { return h[i] > h[j] }
+func (h revHeap) Swap(i, j int)       { h[i], h[j] = h[j], h[i] }
+func (h *revHeap) Push(x interface{}) { *h = append(*h, x.(int64)) }
+func (h *revHeap) Pop() interface{} {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
 }
 
 // dropVersion deletes the log record at lk and the lease index entry it is
