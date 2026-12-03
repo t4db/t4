@@ -495,6 +495,29 @@ func (s *Store) newApplyBatch(entries []wal.Entry) *pebble.Batch {
 // Apply applies a batch of WAL entries to the store and notifies watchers.
 // Entries must be ordered by revision. Apply is not safe for concurrent use.
 func (s *Store) Apply(entries []wal.Entry) error {
+	return s.apply(entries, 0)
+}
+
+// ApplyRaft is Apply for Raft mode: it also records raftIndex as the last
+// Raft entry applied (RaftApplied), in the same batch as entries.
+func (s *Store) ApplyRaft(entries []wal.Entry, raftIndex uint64) error {
+	return s.apply(entries, raftIndex)
+}
+
+// RaftApplied returns the index ApplyRaft last recorded, or 0.
+func (s *Store) RaftApplied() (uint64, error) {
+	v, closer, err := s.db.Get(metaRaftAppliedKey)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("store: read raft applied index: %w", err)
+	}
+	defer func() { _ = closer.Close() }()
+	return uint64(decodeRev(v)), nil
+}
+
+func (s *Store) apply(entries []wal.Entry, raftIndex uint64) error {
 	if len(entries) == 0 {
 		return nil
 	}
@@ -540,6 +563,12 @@ func (s *Store) Apply(entries []wal.Entry) error {
 		}
 		if seq := e.Sequence(); seq > maxSeq {
 			maxSeq = seq
+		}
+	}
+	if raftIndex > 0 {
+		if err := b.Set(metaRaftAppliedKey, encodeRev(int64(raftIndex)), pebble.NoSync); err != nil {
+			_ = b.Close()
+			return fmt.Errorf("store: set raft applied index: %w", err)
 		}
 	}
 	if err := s.commitBatch(b, maxRev, maxSeq, tip, true, false, hist.done()); err != nil {

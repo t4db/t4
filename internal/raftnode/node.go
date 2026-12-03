@@ -42,6 +42,10 @@ type Config struct {
 	// Apply receives committed entries in log order, empty ones included
 	// (a new leader's first entry). An error stops the node.
 	Apply func([]*pb.Entry) error
+	// OnLeader, if set, is told the leader and term whenever the leader
+	// this node knows of changes (0 for none), before the entries of the
+	// same Ready are applied. It runs on the Ready loop and must not block.
+	OnLeader func(lead, term uint64)
 	// ClientTLS secures connections to peers; nil means plaintext.
 	ClientTLS credentials.TransportCredentials
 	// Logger receives the Raft library's logs; nil means its default.
@@ -111,6 +115,10 @@ func Start(cfg Config) (*Node, error) {
 		MaxUncommittedEntriesSize: 1 << 30,
 		CheckQuorum:               true,
 		PreVote:                   true,
+		// A proposal carries what its leader prepared on its own state, so
+		// one made on a node that is no longer leader must fail there, not
+		// reach the new leader.
+		DisableProposalForwarding: true,
 		ReadOnlyOption:            raft.ReadOnlySafe,
 		Logger:                    cfg.Logger,
 	}
@@ -151,11 +159,11 @@ func (n *Node) run() {
 // handle persists, sends and applies one Ready, in that order: a message may
 // promise what the log holds, so the log is synced first.
 func (n *Node) handle(rd raft.Ready) error {
-	if rd.SoftState != nil {
-		n.leader.Store(rd.Lead)
-	}
 	if err := n.store.Save(rd.HardState, rd.Entries, rd.Snapshot); err != nil {
 		return err
+	}
+	if rd.SoftState != nil && rd.Lead != n.leader.Swap(rd.Lead) && n.cfg.OnLeader != nil {
+		n.cfg.OnLeader(rd.Lead, n.raft.Status().GetTerm())
 	}
 	n.tr.send(rd.Messages)
 	if !raft.IsEmptySnap(rd.Snapshot) {
@@ -175,8 +183,9 @@ func (n *Node) handle(rd raft.Ready) error {
 	return nil
 }
 
-// Propose asks the cluster to commit data. It returns once the leader has
-// it, or an error if there is no leader; commit shows up in Apply.
+// Propose asks the cluster to commit data. It returns once this node, as
+// leader, has it in its log, or an error if this node is not the leader;
+// commit shows up in Apply.
 func (n *Node) Propose(ctx context.Context, data []byte) error {
 	return n.raft.Propose(ctx, data)
 }

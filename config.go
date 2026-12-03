@@ -38,6 +38,19 @@ const (
 
 // FollowerWaitMode controls how many follower ACKs a leader waits for before
 // applying a batch locally and acknowledging the write to the client.
+// Consensus is how a multi-node cluster picks its leader and commits writes.
+type Consensus string
+
+const (
+	// ConsensusLock: the leader holds a lock in object storage (default).
+	ConsensusLock Consensus = "lock"
+	// ConsensusRaft: a majority of InitialCluster elects the leader and
+	// commits each write (docs/design/raft-mode.md). In development: it does
+	// not use object storage yet, and reads are not linearizable on
+	// followers.
+	ConsensusRaft Consensus = "raft"
+)
+
 type FollowerWaitMode string
 
 const (
@@ -225,6 +238,15 @@ type Config struct {
 	// Multi-node mode is enabled when PeerListenAddr is non-empty.
 	// ObjectStore must also be configured (it hosts the leader lock).
 
+	// Consensus picks how the leader is chosen and writes committed.
+	// Default: ConsensusLock.
+	Consensus Consensus
+
+	// InitialCluster lists every member of a Raft mode cluster, this node
+	// included, as NodeID → peer address. Required in Raft mode, and the
+	// same on every member.
+	InitialCluster map[string]string
+
 	// NodeID is a stable, unique identifier for this node.
 	// Defaults to the machine hostname.
 	NodeID string
@@ -396,6 +418,9 @@ func (c *Config) setDefaults() {
 		} else {
 			c.NodeID = "node-0"
 		}
+	}
+	if c.Consensus == "" {
+		c.Consensus = ConsensusLock
 	}
 	if c.AdvertisePeerAddr == "" {
 		c.AdvertisePeerAddr = c.PeerListenAddr

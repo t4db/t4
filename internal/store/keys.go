@@ -38,6 +38,10 @@ var (
 	// metaCurrentRevKey after Compact entries (which consume a sequence but
 	// not a revision).
 	metaLastSeqKey = []byte{prefixMeta, 's', 'e', 'q'}
+	// metaRaftAppliedKey persists, in Raft mode, the index of the last Raft
+	// entry whose T4 entries are applied. It is written in the same batch as
+	// them, so the two never disagree.
+	metaRaftAppliedKey = []byte{prefixMeta, 'r', 'a', 'f', 't'}
 
 	revisionSamplePrefix = []byte{prefixMeta, 'r', 't'}
 	revisionSampleLower  = []byte{prefixMeta, 'r', 't'}

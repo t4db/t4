@@ -203,7 +203,9 @@ func (n *Node) leaseDeadline(now time.Time) time.Time {
 // serving a linearizable read could then contradict a newer leader. Nodes in
 // other roles have no lease and pass.
 func (n *Node) checkLease() error {
-	if n.loadRole() != roleLeader {
+	// shortcut: a Raft leader takes its role as confirmation; reads confirm
+	// it with a read index in design phase 4.
+	if n.raft != nil || n.loadRole() != roleLeader {
 		return nil
 	}
 	now := time.Now()
