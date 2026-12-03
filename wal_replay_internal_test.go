@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"testing"
 
 	istore "github.com/t4db/t4/internal/store"
@@ -105,7 +106,7 @@ func TestMergeSkipsCoveredSegments(t *testing.T) {
 		opened = append(opened, keys[i])
 		return obj.Get(context.Background(), keys[i])
 	}
-	merged, err := mergeWALSegments(keys, open, 2, nil, "test", NoopLogger)
+	merged, err := collectMerge(keys, open, 2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,14 +137,14 @@ func mergeKeys(t *testing.T, segs ...[2]int64) ([]string, func(int) (io.ReadClos
 // over at 3.
 func TestMergeDetectsBoundaryTermMismatch(t *testing.T) {
 	keys, open := mergeKeys(t, [2]int64{1, 1}, [2]int64{1, 2}, [2]int64{1, 3}, [2]int64{2, 3}, [2]int64{2, 4})
-	_, err := mergeWALSegments(keys, open, 3, &replayBoundary{term: 1}, "test", NoopLogger)
+	_, err := collectMerge(keys, open, 3, &replayBoundary{term: 1})
 	var div *divergedError
 	if !errors.As(err, &div) || div.seq != 3 || div.local != 1 || div.remote != 2 || div.newest != 2 {
 		t.Fatalf("got %v, want divergence at 3 (local 1, remote 2, newest 2)", err)
 	}
 	// The same node continuing term 2's log replays normally, without the
 	// boundary entry.
-	merged, err := mergeWALSegments(keys, open, 3, &replayBoundary{term: 2}, "test", NoopLogger)
+	merged, err := collectMerge(keys, open, 3, &replayBoundary{term: 2})
 	if err != nil || len(merged) != 1 || merged[0].Sequence() != 4 {
 		t.Fatalf("matching boundary: %+v, %v", merged, err)
 	}
@@ -152,15 +153,89 @@ func TestMergeDetectsBoundaryTermMismatch(t *testing.T) {
 // A boundary entry may only be missing where a checkpoint covers it.
 func TestMergeBoundaryUnverified(t *testing.T) {
 	keys, open := mergeKeys(t, [2]int64{2, 5}, [2]int64{2, 6})
-	if _, err := mergeWALSegments(keys, open, 3, &replayBoundary{term: 2, coveredThrough: 2}, "test", NoopLogger); !errors.Is(err, errBoundaryUnverified) {
+	if _, err := collectMerge(keys, open, 3, &replayBoundary{term: 2, coveredThrough: 2}); !errors.Is(err, errBoundaryUnverified) {
 		t.Fatalf("uncovered missing boundary: %v", err)
 	}
 	// Covered by a checkpoint: its segment may be gone.
-	if _, err := mergeWALSegments(keys, open, 4, &replayBoundary{term: 2, coveredThrough: 4}, "test", NoopLogger); err != nil {
+	if _, err := collectMerge(keys, open, 4, &replayBoundary{term: 2, coveredThrough: 4}); err != nil {
 		t.Fatalf("covered missing boundary: %v", err)
 	}
 	// Nothing past the boundary: nothing to check or replay.
-	if merged, err := mergeWALSegments(keys, open, 6, &replayBoundary{term: 2}, "test", NoopLogger); err != nil || len(merged) != 0 {
+	if merged, err := collectMerge(keys, open, 6, &replayBoundary{term: 2}); err != nil || len(merged) != 0 {
 		t.Fatalf("at the end: %+v, %v", merged, err)
+	}
+}
+
+// collectMerge runs mergeWALSegments and returns everything it applied.
+func collectMerge(keys []string, open func(int) (io.ReadCloser, error), afterSeq int64, b *replayBoundary) ([]wal.Entry, error) {
+	var out []wal.Entry
+	err := mergeWALSegments(keys, open, afterSeq, b, "test", NoopLogger, func(es []wal.Entry) error {
+		out = append(out, es...)
+		return nil
+	})
+	return out, err
+}
+
+// TestMergeStreamsInChunks: a backlog is handed over in bounded chunks, in
+// sequence order, with copies of a term's entries passed on once, the
+// takeover cutoff applied, and a hole failing it after the chunks before it
+// (#474).
+func TestMergeStreamsInChunks(t *testing.T) {
+	old := replayChunkBytes
+	replayChunkBytes = 300
+	t.Cleanup(func() { replayChunkBytes = old })
+
+	obj := object.NewMem()
+	entry := func(term uint64, seq int64) wal.Entry {
+		return wal.Entry{Revision: seq, Term: term, Op: wal.OpCreate, Key: fmt.Sprintf("/k%d", seq), Value: []byte("v"), CreateRevision: seq, Version: 1}
+	}
+	seg := func(term uint64, from, to int64) string {
+		var es []wal.Entry
+		for s := from; s <= to; s++ {
+			es = append(es, entry(term, s))
+		}
+		return putSegment(t, obj, term, es...).Key
+	}
+	keys := []string{
+		seg(1, 1, 10),
+		seg(1, 5, 12), // a follower's copy, cut elsewhere
+		seg(1, 13, 25),
+		seg(2, 20, 30), // term 2 took over at 20: term 1's 20-25 lose
+	}
+	open := func(i int) (io.ReadCloser, error) { return obj.Get(context.Background(), keys[i]) }
+
+	var chunks int
+	var got []wal.Entry
+	err := mergeWALSegments(keys, open, 3, nil, "test", NoopLogger, func(es []wal.Entry) error {
+		chunks++
+		got = append(got, es...)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chunks < 3 {
+		t.Fatalf("%d chunks, want the backlog split", chunks)
+	}
+	for i, e := range got {
+		want := int64(4 + i)
+		if e.Sequence() != want || (want >= 20) != (e.Term == 2) {
+			t.Fatalf("entry %d: seq %d term %d", i, e.Sequence(), e.Term)
+		}
+	}
+	if got[len(got)-1].Sequence() != 30 {
+		t.Fatalf("ended at %d, want 30", got[len(got)-1].Sequence())
+	}
+
+	// A hole after the first chunks: those are applied, then it fails.
+	holed := []string{keys[0], seg(1, 12, 15)}
+	open = func(i int) (io.ReadCloser, error) { return obj.Get(context.Background(), holed[i]) }
+	got = nil
+	err = mergeWALSegments(holed, open, 0, nil, "test", NoopLogger, func(es []wal.Entry) error {
+		got = append(got, es...)
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "missing sequence") || len(got) != 10 {
+		t.Fatalf("hole at 11: applied %d entries, err %v", len(got), err)
 	}
 }

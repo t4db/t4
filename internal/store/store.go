@@ -653,14 +653,47 @@ var errRevisionRewrite = errors.New("store: entry rewrites an applied revision")
 // these revisions would still claim to cover pins below them.
 //
 // Recover only extends history: an entry consuming a revision at or below
-// the store's current one, or below one earlier in the batch, fails it with
+// the store's current one, or below one earlier in the call, fails it with
 // errRevisionRewrite and nothing is applied. Callers resolve term conflicts
 // before replaying (mergeWALSegments); undoing one here would need the
 // older term's later records, counters and meta writes reverted too.
+//
+// Entries are committed in batches of about recoverChunkBytes, so a replay
+// backlog of any size fits: Pebble refuses a batch past 4 GB (#474).
+// Watchers and readers may see a prefix of entries applied.
 func (s *Store) Recover(entries []wal.Entry) error {
-	if len(entries) == 0 {
-		return nil
+	appliedRev := s.CurrentRevision()
+	for i := range entries {
+		e := &entries[i]
+		if e.Op == wal.OpCompact || !e.ConsumesRevision() {
+			continue
+		}
+		if e.Revision <= appliedRev {
+			return fmt.Errorf("%w: seq=%d term=%d rev=%d after rev %d",
+				errRevisionRewrite, e.Sequence(), e.Term, e.Revision, appliedRev)
+		}
+		appliedRev = e.Revision
 	}
+	for len(entries) > 0 {
+		n, size := 0, 0
+		for n < len(entries) && (n == 0 || size < recoverChunkBytes) {
+			size += entries[n].MemSize()
+			n++
+		}
+		if err := s.recoverBatch(entries[:n]); err != nil {
+			return err
+		}
+		entries = entries[n:]
+	}
+	return nil
+}
+
+// recoverChunkBytes is roughly how much of the entries' keys and values one
+// batch of Recover holds. A variable for tests.
+var recoverChunkBytes = 64 << 20
+
+// recoverBatch is Recover for entries that fit one batch.
+func (s *Store) recoverBatch(entries []wal.Entry) error {
 	b := s.newApplyBatch(entries)
 	var maxRev, maxSeq int64
 	var tip Position
