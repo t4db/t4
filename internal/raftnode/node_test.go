@@ -389,3 +389,80 @@ func TestMembershipGrowsFromOneNode(t *testing.T) {
 	c.propose(c.leader(), "c")
 	c.waitApplied([]string{"a", "b", "c"}, c.members[0], c.members[1])
 }
+
+// TestReadIndex: a read index on any node returns once that node applied
+// what was committed before the call; a node without a majority gets none.
+func TestReadIndex(t *testing.T) {
+	c := newCluster(t, 3, 3)
+	lead := c.leader()
+	// A follower that knows no leader yet drops a read index request.
+	for _, m := range c.members {
+		for deadline := time.Now().Add(10 * time.Second); m.node.Load().Leader() != lead.id; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%x never learned the leader", m.id)
+			}
+		}
+	}
+	for i := range 20 {
+		v := fmt.Sprintf("v%d", i)
+		// Leadership may move (readIndexRetrying), and only a leader takes
+		// proposals.
+		lead := c.leader()
+		c.propose(lead, v)
+		// Wait for the leader to apply it: then it is committed.
+		c.waitAppliedPrefix(lead, v)
+		for _, m := range c.members {
+			if err := readIndexRetrying(m.node.Load()); err != nil {
+				t.Fatalf("read index on %x: %v", m.id, err)
+			}
+			if _, got := m.state(); !slices.Contains(got, v) {
+				t.Fatalf("%x passed a read index without %s: %v", m.id, v, got)
+			}
+		}
+	}
+
+	// Concurrent reads share rounds.
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := readIndexRetrying(c.members[1].node.Load()); err != nil {
+				t.Errorf("concurrent read index: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	c.stop(c.members[1])
+	c.stop(c.members[2])
+	if err := c.members[0].node.Load().ReadIndex(context.Background()); !errors.Is(err, ErrReadTimeout) {
+		t.Fatalf("read index without a majority: %v", err)
+	}
+}
+
+// readIndexRetrying retries a read index no leader confirmed: with a 100 ms
+// election timeout a loaded test machine changes leaders now and then.
+func readIndexRetrying(n *Node) error {
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		err := n.ReadIndex(context.Background())
+		if !errors.Is(err, ErrReadTimeout) || time.Now().After(deadline) {
+			return err
+		}
+	}
+}
+
+// waitAppliedPrefix waits until m applied v.
+func (c *cluster) waitAppliedPrefix(m *member, v string) {
+	c.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, got := m.state(); slices.Contains(got, v) {
+			return
+		}
+		if time.Now().After(deadline) {
+			c.t.Fatalf("%x never applied %s", m.id, v)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}

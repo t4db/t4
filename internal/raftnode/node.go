@@ -120,6 +120,20 @@ type Node struct {
 	conf    *pb.ConfState
 	members map[uint64]Member
 
+	// Read index (ReadIndex): requests gather in readNext while a round is
+	// out; readWait holds each round's answer channel by request ID.
+	readMu   sync.Mutex
+	readNext *readRound
+	reading  bool
+	readSeq  uint64
+	readWait map[uint64]chan uint64
+
+	// applied is the index of the last entry handed to Apply or applied as a
+	// membership change; appliedC is closed and replaced when it moves.
+	appliedMu sync.Mutex
+	applied   uint64
+	appliedC  chan struct{}
+
 	stopOnce sync.Once
 	stopc    chan struct{}
 	done     chan struct{}
@@ -168,8 +182,10 @@ func Start(cfg Config) (*Node, error) {
 	n := &Node{
 		cfg:     cfg,
 		store:   store,
-		conf:    &pb.ConfState{},
-		members: map[uint64]Member{},
+		conf:     &pb.ConfState{},
+		members:  map[uint64]Member{},
+		readWait: map[uint64]chan uint64{},
+		appliedC: make(chan struct{}),
 		stopc:   make(chan struct{}),
 		done:    make(chan struct{}),
 	}
@@ -177,6 +193,9 @@ func Start(cfg Config) (*Node, error) {
 	// after it come back through the Ready loop, applied again.
 	_, cs, _ := store.InitialState()
 	n.conf = cs
+	if snap, err := store.Snapshot(); err == nil {
+		n.applied = snap.GetMetadata().GetIndex()
+	}
 	if store.Empty() && len(cfg.Bootstrap) > 0 {
 		peers := make([]raft.Peer, len(cfg.Bootstrap))
 		for i, m := range cfg.Bootstrap {
@@ -224,6 +243,7 @@ func (n *Node) handle(rd raft.Ready) error {
 		n.cfg.OnLeader(rd.Lead, n.raft.Status().GetTerm())
 	}
 	n.tr.send(rd.Messages)
+	n.answerReads(rd.ReadStates)
 	if !raft.IsEmptySnap(rd.Snapshot) {
 		// shortcut: no snapshots until a node can restore a checkpoint (design phase 6).
 		return fmt.Errorf("raftnode: snapshot at %d received; restoring one is not implemented", rd.Snapshot.GetMetadata().GetIndex())
@@ -257,7 +277,144 @@ func (n *Node) handle(rd raft.Ready) error {
 			return fmt.Errorf("raftnode: entry %d has type %v, which this node does not propose", e.GetIndex(), e.GetType())
 		}
 	}
-	return flush()
+	if err := flush(); err != nil {
+		return err
+	}
+	if k := len(rd.CommittedEntries); k > 0 {
+		n.setApplied(rd.CommittedEntries[k-1].GetIndex())
+	}
+	return nil
+}
+
+func (n *Node) setApplied(i uint64) {
+	n.appliedMu.Lock()
+	defer n.appliedMu.Unlock()
+	n.applied = i
+	close(n.appliedC)
+	n.appliedC = make(chan struct{})
+}
+
+// ErrReadTimeout reports a read index no leader confirmed in time: there is
+// none, or this node cannot reach a majority.
+var ErrReadTimeout = errors.New("raftnode: no leader confirmed a read index")
+
+// readRound is one read index request, shared by the reads that gathered
+// before it went out.
+type readRound struct {
+	done  chan struct{}
+	index uint64
+	err   error
+}
+
+// ReadIndex returns once this node has applied every entry committed when
+// the call was made, as a leader confirmed with a heartbeat round: a read
+// of local state after it is linearizable. Concurrent calls share a round;
+// one made while a round is out waits for the next, which starts after it.
+func (n *Node) ReadIndex(ctx context.Context) error {
+	n.readMu.Lock()
+	r := n.readNext
+	if r == nil {
+		r = &readRound{done: make(chan struct{})}
+		n.readNext = r
+		if !n.reading {
+			n.reading = true
+			go n.readLoop()
+		}
+	}
+	n.readMu.Unlock()
+	select {
+	case <-r.done:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-n.done:
+		return raft.ErrStopped
+	}
+	if r.err != nil {
+		return r.err
+	}
+	for {
+		n.appliedMu.Lock()
+		applied, ch := n.applied, n.appliedC
+		n.appliedMu.Unlock()
+		if applied >= r.index {
+			return nil
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-n.done:
+			return raft.ErrStopped
+		}
+	}
+}
+
+func (n *Node) readLoop() {
+	for {
+		n.readMu.Lock()
+		r := n.readNext
+		n.readNext = nil
+		if r == nil {
+			n.reading = false
+			n.readMu.Unlock()
+			return
+		}
+		n.readSeq++
+		id := n.readSeq
+		ch := make(chan uint64, 1)
+		n.readWait[id] = ch
+		n.readMu.Unlock()
+
+		r.index, r.err = n.readRound(id, ch)
+		n.readMu.Lock()
+		delete(n.readWait, id)
+		n.readMu.Unlock()
+		close(r.done)
+	}
+}
+
+func (n *Node) readRound(id uint64, ch chan uint64) (uint64, error) {
+	// Two election timeouts: a leader steps down after one without a
+	// majority, and a new one is elected in about another.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Duration(n.cfg.ElectionTicks)*n.cfg.Tick)
+	defer cancel()
+	// A follower without a leader drops the request: only the timeout ends it.
+	if err := n.raft.ReadIndex(ctx, binary.BigEndian.AppendUint64(nil, id)); err != nil {
+		return 0, err
+	}
+	select {
+	case i := <-ch:
+		return i, nil
+	case <-ctx.Done():
+		return 0, ErrReadTimeout
+	case <-n.done:
+		return 0, raft.ErrStopped
+	}
+}
+
+func (n *Node) answerReads(states []raft.ReadState) {
+	if len(states) == 0 {
+		return
+	}
+	n.readMu.Lock()
+	defer n.readMu.Unlock()
+	for _, rs := range states {
+		if len(rs.RequestCtx) != 8 {
+			continue
+		}
+		if ch, ok := n.readWait[binary.BigEndian.Uint64(rs.RequestCtx)]; ok {
+			select {
+			case ch <- rs.Index:
+			default:
+			}
+		}
+	}
+}
+
+// ElectionTimeout is how long a follower waits for the leader before an
+// election.
+func (n *Node) ElectionTimeout() time.Duration {
+	return time.Duration(n.cfg.ElectionTicks) * n.cfg.Tick
 }
 
 func (n *Node) applyConfChange(cc *pb.ConfChange) {

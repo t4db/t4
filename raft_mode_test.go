@@ -585,3 +585,90 @@ func TestNextRaftMembership(t *testing.T) {
 		t.Fatalf("removed a member right after the leader started: %q", why)
 	}
 }
+
+// TestRaftModeLinearizableReads: a linearizable read on any node sees every
+// write acknowledged before it began, compactions included.
+func TestRaftModeLinearizableReads(t *testing.T) {
+	c := newRaftCluster(t, 3)
+	ctx := context.Background()
+	lead := c.leader()
+	var rev int64
+	for i := range 50 {
+		v := fmt.Sprint(i)
+		rev = c.put(lead, "k", v)
+		for id, n := range c.nodes {
+			kv, err := n.LinearizableGet(ctx, "k")
+			if err != nil || kv == nil || string(kv.Value) != v {
+				t.Fatalf("%s read %+v (%v) after write %s", id, kv, err, v)
+			}
+			if r, err := n.LinearizableRevision(ctx); err != nil || r < rev {
+				t.Fatalf("%s at revision %d (%v) after write at %d", id, r, err, rev)
+			}
+		}
+	}
+	if err := c.nodes[lead].Compact(ctx, rev-1); err != nil {
+		t.Fatal(err)
+	}
+	for id, n := range c.nodes {
+		if _, err := n.LinearizableGet(ctx, "k", WithRevision(rev-10)); !errors.Is(err, ErrCompacted) {
+			t.Fatalf("%s read below a compaction: %v", id, err)
+		}
+	}
+}
+
+// TestRaftModeCutOffNodeRefusesLinearizableReads: a node without a
+// majority, leader or not, serves serializable reads only.
+func TestRaftModeCutOffNodeRefusesLinearizableReads(t *testing.T) {
+	c := newRaftCluster(t, 3)
+	lead := c.leader()
+	c.put(lead, "a", "1")
+	for id := range c.addrs {
+		if id != lead {
+			c.close(id)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := c.nodes[lead].LinearizableGet(ctx, "a"); !errors.Is(err, ErrNoLeader) {
+		t.Fatalf("a cut-off leader's linearizable read: %v", err)
+	}
+	if kv, err := c.nodes[lead].Get("a"); err != nil || kv == nil {
+		t.Fatalf("serializable read: %+v %v", kv, err)
+	}
+}
+
+// TestRaftModeLeaseRenewals: renewals go to the leader from any node, and a
+// new leader counts every lease as renewed an election timeout after it
+// took over.
+func TestRaftModeLeaseRenewals(t *testing.T) {
+	c := newRaftCluster(t, 3)
+	ctx := context.Background()
+	lead := c.leader()
+	var followers []string
+	for id := range c.nodes {
+		if id != lead {
+			followers = append(followers, id)
+		}
+	}
+	before := time.Now()
+	if err := c.nodes[followers[0]].RenewLease(ctx, 7, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	at, err := c.nodes[followers[1]].LeaseRenewedAt(ctx, []int64{7})
+	if err != nil || at[0].Before(before.Add(-100*time.Millisecond)) {
+		t.Fatalf("renewal time %v (%v), renewed after %v", at, err, before)
+	}
+
+	closed := time.Now()
+	c.close(lead)
+	newLead := c.leader()
+	at, err = c.nodes[newLead].LeaseRenewedAt(ctx, []int64{7, 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, a := range at {
+		if !a.After(closed.Add(time.Second)) {
+			t.Fatalf("lease %d renewed at %v after a leader change, want after the old leader closed (%v) plus an election timeout", i, a, closed)
+		}
+	}
+}
