@@ -405,6 +405,9 @@ func TestReadIndex(t *testing.T) {
 	}
 	for i := range 20 {
 		v := fmt.Sprintf("v%d", i)
+		// Leadership may move (readIndexRetrying), and only a leader takes
+		// proposals.
+		lead := c.leader()
 		c.propose(lead, v)
 		// Wait for the leader to apply it: then it is committed.
 		c.waitAppliedPrefix(lead, v)
