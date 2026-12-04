@@ -23,6 +23,8 @@ failure:
 cd tests/etcddiff && ETCDDIFF_SEED=<seed> go test -count=1 ./...
 ```
 
+`T4_ETCDDIFF_CONSENSUS=raft` runs T4 as a one-node Raft mode cluster.
+
 The tests need a database created with the meta keyspace. In databases
 created by earlier releases, lease and auth bookkeeping consumes revisions and
 diverges from etcd by design.

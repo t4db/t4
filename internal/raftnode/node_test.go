@@ -113,7 +113,7 @@ func (c *cluster) serve(m *member) {
 		}
 		m.lis = lis
 	}
-	m.srv = grpc.NewServer(grpc.ForceServerCodec(peer.Codec{}))
+	m.srv = grpc.NewServer(append(peer.ServerOptions(), grpc.ForceServerCodec(peer.Codec{}))...)
 	peer.RegisterRaftServer(m.srv, m)
 	go func() { _ = m.srv.Serve(m.lis) }()
 }

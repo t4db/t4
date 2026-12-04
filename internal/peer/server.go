@@ -37,6 +37,13 @@ func ServerOptions() []grpc.ServerOption {
 			Time:    time.Second, // gRPC's minimum
 			Timeout: HeartbeatTimeout,
 		}),
+		// Raft mode's transport pings every 10 s (raftnode) to find a
+		// stream stuck on a dead connection; gRPC's default refuses pings
+		// more often than every 5 minutes.
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			MinTime:             5 * time.Second,
+			PermitWithoutStream: true,
+		}),
 		grpc.ConnectionTimeout(10 * time.Second),
 	}
 }

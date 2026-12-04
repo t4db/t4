@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,6 +29,8 @@ import (
 // clusters need one: nodes elect a leader and find each other through it.
 type s3Config struct {
 	endpoint, region, bucket, access, secret string
+	// raft runs the cluster in Raft mode (T4_ROBUSTNESS_CONSENSUS=raft).
+	raft bool
 }
 
 // s3FromEnv returns the object store configured by the environment, or false
@@ -42,6 +45,7 @@ func s3FromEnv() (s3Config, bool) {
 		bucket:   envOr("S3_BUCKET", "t4-robustness"),
 		access:   envOr("S3_ACCESS_KEY", "t4testadmin"),
 		secret:   envOr("S3_SECRET_KEY", "t4testadmin"),
+		raft:     os.Getenv("T4_ROBUSTNESS_CONSENSUS") == "raft",
 	}, true
 }
 
@@ -87,6 +91,7 @@ func ensureBucket(ctx context.Context, cfg s3Config) error {
 type cluster struct {
 	t     *testing.T
 	nodes []*node
+	raft  bool // Raft mode
 }
 
 type node struct {
@@ -113,7 +118,7 @@ type node struct {
 
 func newCluster(t *testing.T, bin string, size int, s3 *s3Config) *cluster {
 	t.Helper()
-	c := &cluster{t: t}
+	c := &cluster{t: t, raft: s3 != nil && s3.raft}
 	dir := t.TempDir()
 	prefix := fmt.Sprintf("%s-%d", strings.ReplaceAll(t.Name(), "/", "_"), time.Now().UnixNano())
 	for i := range size {
@@ -149,6 +154,9 @@ func newCluster(t *testing.T, bin string, size int, s3 *s3Config) *cluster {
 				"--follower-max-retries", "2",
 				"--leader-watch-interval-sec", "2",
 			)
+			if s3.raft {
+				n.args = append(n.args, "--consensus", "raft")
+			}
 		}
 		if err := os.MkdirAll(filepath.Dir(n.logPath), 0o755); err != nil {
 			t.Fatal(err)
@@ -203,7 +211,10 @@ func (c *cluster) waitReady(ctx context.Context) error {
 // profile's 200 ms timeout. The run is then discarded for not reaching
 // MinimalQPS before the failpoint, which says nothing about T4.
 //
-// A single node has no peers to wait for, and never enters that mode.
+// A single node has no peers to wait for, and never enters that mode. A Raft
+// mode leader never does either, as its writes wait for a majority: it
+// waits instead until every node votes, so a failpoint meets the whole
+// cluster rather than a leader with learners.
 func (c *cluster) waitReplicated(ctx context.Context) error {
 	if len(c.nodes) == 1 {
 		return nil
@@ -227,6 +238,16 @@ func (c *cluster) replicated(ctx context.Context) error {
 	l, err := c.leader(ctx)
 	if err != nil {
 		return err
+	}
+	if c.raft {
+		voters, err := l.metric(ctx, raftVotersMetric)
+		if err != nil {
+			return fmt.Errorf("%s voters: %w", l.name, err)
+		}
+		if voters != len(c.nodes) {
+			return fmt.Errorf("leader %s has %d voters, want %d", l.name, voters, len(c.nodes))
+		}
+		return nil
 	}
 	followers, err := l.connectedFollowers(ctx)
 	if err != nil {
@@ -369,32 +390,58 @@ func (n *node) status(ctx context.Context) (*clientv3.StatusResponse, error) {
 // is the number of followers replicating from this node right now.
 const followerLagMetric = "t4_follower_lag_revisions{"
 
+// raftVotersMetric is a Raft mode node's count of voters.
+const raftVotersMetric = `t4_raft_members{role="voter"} `
+
 // connectedFollowers counts the followers replicating from this node. It is
 // read over the metrics endpoint because nothing on the client API reports it,
 // and it is zero on a node that is not the leader.
 func (n *node) connectedFollowers(ctx context.Context) (int, error) {
+	lines, err := n.metrics(ctx)
+	followers := 0
+	for _, l := range lines {
+		if strings.HasPrefix(l, followerLagMetric) {
+			followers++
+		}
+	}
+	return followers, err
+}
+
+// metric returns the value of the series whose line starts with prefix,
+// or 0 if the node has none.
+func (n *node) metric(ctx context.Context, prefix string) (int, error) {
+	lines, err := n.metrics(ctx)
+	for _, l := range lines {
+		if v, ok := strings.CutPrefix(l, prefix); ok {
+			f, err := strconv.ParseFloat(v, 64)
+			return int(f), err
+		}
+	}
+	return 0, err
+}
+
+// metrics returns the lines of the node's /metrics.
+func (n *node) metrics(ctx context.Context) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+n.metricsAddr+"/metrics", nil)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("GET /metrics: %s", resp.Status)
+		return nil, fmt.Errorf("GET /metrics: %s", resp.Status)
 	}
-	followers := 0
+	var lines []string
 	sc := bufio.NewScanner(resp.Body)
 	for sc.Scan() {
-		if strings.HasPrefix(sc.Text(), followerLagMetric) {
-			followers++
-		}
+		lines = append(lines, sc.Text())
 	}
-	return followers, sc.Err()
+	return lines, sc.Err()
 }
 
 func (n *node) waitReady(ctx context.Context) error {

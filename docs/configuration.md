@@ -288,6 +288,7 @@ metadata.
 | `t4 run` | `T4_CLIENT_TLS_CA` | `--client-tls-ca` |
 | `t4 run` | `T4_CLIENT_TLS_CERT` | `--client-tls-cert` |
 | `t4 run` | `T4_CLIENT_TLS_KEY` | `--client-tls-key` |
+| `t4 run` | `T4_CONSENSUS` | `--consensus` |
 | `t4 run` | `T4_DATA_DIR` | `--data-dir` |
 | `t4 run` | `T4_ENABLE_GRPC_GATEWAY` | `--enable-grpc-gateway` |
 | `t4 run` | `T4_FOLLOWER_MAX_RETRIES` | `--follower-max-retries` |
@@ -472,6 +473,7 @@ Generated from the CLI flag definitions in Go. Run `go run ./hack/docgen` after 
 | `t4 run` | `--client-tls-ca` | — | `T4_CLIENT_TLS_CA` | No | CA certificate for client mTLS (PEM); omit for server-only TLS |
 | `t4 run` | `--client-tls-cert` | — | `T4_CLIENT_TLS_CERT` | No | server certificate file for client-facing TLS (PEM) |
 | `t4 run` | `--client-tls-key` | — | `T4_CLIENT_TLS_KEY` | No | server private key file for client-facing TLS (PEM) |
+| `t4 run` | `--consensus` | `lock` | `T4_CONSENSUS` | No | how a cluster elects its leader and commits writes: lock (a lock in object storage) or raft (a majority of the nodes; object storage off the write path) |
 | `t4 run` | `--data-dir` | `/var/lib/t4` | `T4_DATA_DIR` | No | directory for Pebble data and local WAL segments |
 | `t4 run` | `--enable-grpc-gateway` | `true` | `T4_ENABLE_GRPC_GATEWAY` | No | also serve the etcd v3 JSON/HTTP API on --listen, for clients that cannot speak gRPC; streaming RPCs (watch, lease keepalive) are served over websockets |
 | `t4 run` | `--follower-max-retries` | `5` | `T4_FOLLOWER_MAX_RETRIES` | No | consecutive stream failures before a follower that never heard the leader attempts a takeover |

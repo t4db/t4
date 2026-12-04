@@ -115,6 +115,10 @@ var (
 	// disconnects so only currently-connected followers appear.
 	FollowerLag *prometheus.GaugeVec
 
+	// RaftMembers is, in Raft mode, the cluster's voters and learners as
+	// this node has applied them. Labelled by role: voter or learner.
+	RaftMembers *prometheus.GaugeVec
+
 	// ObjectStoreOpsTotal counts object storage operations by op type and result.
 	ObjectStoreOpsTotal *prometheus.CounterVec
 
@@ -321,6 +325,11 @@ func Register(reg prometheus.Registerer) {
 			Help: "Number of revisions the follower is behind the leader (0 = fully caught up).",
 		}, []string{"follower_id"})
 
+		RaftMembers = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "t4_raft_members",
+			Help: "Raft mode: the cluster's members by role (voter, learner), as this node has applied them.",
+		}, []string{"role"})
+
 		ObjectStoreOpsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "t4_object_store_ops_total",
 			Help: "Total object storage operations by op (get/put/delete/list/get_etag/put_if_absent/put_if_match) and result (success/error).",
@@ -399,6 +408,7 @@ func Register(reg prometheus.Registerer) {
 			FollowerResyncsTotal,
 			AuthAttemptsTotal,
 			FollowerLag,
+			RaftMembers,
 			ObjectStoreOpsTotal,
 			ObjectStoreDuration,
 			WatchActive,

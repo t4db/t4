@@ -66,6 +66,7 @@ func runCmd() *cobra.Command {
 		leaderWatchIntervalSec int
 		followerMaxRetries     int
 		followerWaitMode       string
+		consensus              string
 		watchSendTimeout       time.Duration
 		// peer mTLS
 		peerTLSCA   string
@@ -125,6 +126,11 @@ func runCmd() *cobra.Command {
 			case "", t4.FollowerWaitNone, t4.FollowerWaitQuorum, t4.FollowerWaitAll:
 			default:
 				return fmt.Errorf("--follower-wait-mode must be one of \"none\", \"quorum\", or \"all\", got %q", followerWaitMode)
+			}
+			switch t4.Consensus(consensus) {
+			case t4.ConsensusLock, t4.ConsensusRaft:
+			default:
+				return fmt.Errorf("--consensus must be \"lock\" or \"raft\", got %q", consensus)
 			}
 			switch t4.AutoCompactMode(autoCompactMode) {
 			case "", t4.AutoCompactOff, t4.AutoCompactTime, t4.AutoCompactRevision:
@@ -189,6 +195,7 @@ func runCmd() *cobra.Command {
 				LeaderWatchInterval:          time.Duration(leaderWatchIntervalSec) * time.Second,
 				FollowerMaxRetries:           followerMaxRetries,
 				FollowerWaitMode:             t4.FollowerWaitMode(followerWaitMode),
+				Consensus:                    t4.Consensus(consensus),
 				TracerProvider:               tp,
 				WatchSendTimeout:             watchSendTimeout,
 			}
@@ -455,6 +462,7 @@ func runCmd() *cobra.Command {
 	cmd.Flags().StringVar(&advertisePeerAddr, "advertise-peer", "", "address followers use to reach this node's peer stream (default: --peer-listen) (env: T4_ADVERTISE_PEER)")
 	cmd.Flags().IntVar(&leaderWatchIntervalSec, "leader-watch-interval-sec", 20, "how often (seconds) the leader renews its lock while it hears all followers; the lock stays valid 3x as long (min 2) (env: T4_LEADER_WATCH_INTERVAL_SEC)")
 	cmd.Flags().IntVar(&followerMaxRetries, "follower-max-retries", 5, "consecutive stream failures before a follower that never heard the leader attempts a takeover (env: T4_FOLLOWER_MAX_RETRIES)")
+	cmd.Flags().StringVar(&consensus, "consensus", "lock", "how a cluster elects its leader and commits writes: lock (a lock in object storage) or raft (a majority of the nodes; object storage off the write path) (env: T4_CONSENSUS)")
 	cmd.Flags().StringVar(&followerWaitMode, "follower-wait-mode", "quorum", "leader wait policy for follower ACKs before commit: none, quorum, or all (env: T4_FOLLOWER_WAIT_MODE)")
 	cmd.Flags().DurationVar(&watchSendTimeout, "watch-send-timeout", 30*time.Second, "cancel a watch whose server-side send queue blocks for longer than this; clients receive a 'mvcc: watcher is slow' cancellation when possible (env: T4_WATCH_SEND_TIMEOUT)")
 	// peer mTLS
@@ -511,6 +519,7 @@ func runCmd() *cobra.Command {
 			"leader-watch-interval-sec":            "T4_LEADER_WATCH_INTERVAL_SEC",
 			"follower-max-retries":                 "T4_FOLLOWER_MAX_RETRIES",
 			"watch-send-timeout":                   "T4_WATCH_SEND_TIMEOUT",
+			"consensus":                            "T4_CONSENSUS",
 			"follower-wait-mode":                   "T4_FOLLOWER_WAIT_MODE",
 			"peer-tls-ca":                          "T4_PEER_TLS_CA",
 			"peer-tls-cert":                        "T4_PEER_TLS_CERT",

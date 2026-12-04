@@ -35,6 +35,7 @@ import (
 	"github.com/t4db/t4"
 	t4etcd "github.com/t4db/t4/etcd"
 	"github.com/t4db/t4/etcd/auth"
+	"github.com/t4db/t4/pkg/object"
 )
 
 var (
@@ -96,11 +97,28 @@ func startEtcd(t *testing.T) string {
 
 func startT4(t *testing.T) string {
 	t.Helper()
-	node, err := t4.Open(t4.Config{DataDir: t.TempDir()})
+	cfg := t4.Config{DataDir: t.TempDir()}
+	if os.Getenv("T4_ETCDDIFF_CONSENSUS") == "raft" {
+		// A one-node Raft mode cluster: every write and linearizable read
+		// goes through Raft.
+		peer, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.PeerListenAddr = peer.Addr().String()
+		_ = peer.Close()
+		cfg.Consensus, cfg.ObjectStore, cfg.NodeID = t4.ConsensusRaft, object.NewMem(), "n1"
+	}
+	node, err := t4.Open(cfg)
 	if err != nil {
 		t.Fatalf("t4.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = node.Close() })
+	for deadline := time.Now().Add(30 * time.Second); !node.IsLeader(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("t4 never took the lead")
+		}
+	}
 	authStore, err := auth.NewStore(node)
 	if err != nil {
 		t.Fatal(err)

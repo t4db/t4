@@ -5,12 +5,15 @@ import (
 	"errors"
 	"math"
 	"sync"
+	"time"
 
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/t4db/t4/internal/peer"
@@ -73,6 +76,19 @@ func (t *transport) setAddr(id uint64, addr string) {
 	// unreachable.
 	conn, _ := grpc.NewClient(addr,
 		grpc.WithTransportCredentials(t.creds),
+		// A connection made while the peer is cut off waits for a handshake
+		// that never comes; by default for 20 s, and the next attempt after
+		// a backoff that grows to 2 minutes. Raft needs the peer back within
+		// an election timeout or so of the network.
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff:           backoff.Config{BaseDelay: 100 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: time.Second},
+			MinConnectTimeout: 2 * time.Second,
+		}),
+		// A stream on a dead connection takes messages until its window is
+		// full, then blocks without an error: an unanswered ping ends the
+		// connection, Send fails, and the next message opens a new stream.
+		// 10 s is the shortest interval gRPC allows.
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 10 * time.Second, Timeout: 2 * time.Second, PermitWithoutStream: true}),
 		grpc.WithDefaultCallOptions(grpc.ForceCodec(peer.Codec{}), grpc.MaxCallSendMsgSize(math.MaxInt32)))
 	ctx, cancel := context.WithCancel(t.ctx)
 	s := &sender{id: id, addr: addr, conn: conn, q: make(chan outMsg, queueLen), cancel: cancel}

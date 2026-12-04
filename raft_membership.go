@@ -19,6 +19,7 @@ import (
 	"github.com/t4db/t4/internal/checkpoint"
 	"github.com/t4db/t4/internal/election"
 	"github.com/t4db/t4/internal/peer"
+	"github.com/t4db/t4/internal/metrics"
 	"github.com/t4db/t4/internal/raftnode"
 	"github.com/t4db/t4/pkg/object"
 )
@@ -45,7 +46,7 @@ const raftClusterKey = "raft/cluster"
 
 // Tests shorten these.
 var (
-	raftMembershipTick = 5 * time.Second
+	raftMembershipTick = time.Second
 	raftMemberTimeout  = 5 * time.Minute
 	raftJoinRetry      = time.Second
 )
@@ -264,6 +265,8 @@ func (n *Node) raftJoin(ctx context.Context, req *peer.RaftJoinRequest) error {
 // cluster record so joiners find the members.
 func (n *Node) raftMembershipChanged(m raftnode.Membership) {
 	n.log.Infof("t4: Raft membership: %d voters, %d learners", len(m.Voters), len(m.Learners))
+	metrics.RaftMembers.WithLabelValues("voter").Set(float64(len(m.Voters)))
+	metrics.RaftMembers.WithLabelValues("learner").Set(float64(len(m.Learners)))
 	<-n.raft.started
 	lead := n.raft.node.Leader()
 	n.raftSetLeaderClient(lead)
