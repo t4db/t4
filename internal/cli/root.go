@@ -11,6 +11,7 @@ func NewRootCmd() *cobra.Command {
 	root.AddCommand(branchCmd())
 	root.AddCommand(restoreCmd())
 	root.AddCommand(gcCmd())
+	root.AddCommand(convertToRaftCmd())
 	root.AddCommand(statusCmd())
 	root.AddCommand(inspectCmd())
 	root.AddCommand(versionCmd())

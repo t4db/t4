@@ -18,6 +18,7 @@ import (
 
 	"github.com/t4db/t4/internal/checkpoint"
 	"github.com/t4db/t4/internal/metrics"
+	"github.com/t4db/t4/internal/raftnode"
 	"github.com/t4db/t4/internal/wal"
 	"github.com/t4db/t4/pkg/object"
 )
@@ -362,6 +363,50 @@ func (n *Node) raftCompact(ctx context.Context) {
 	} else if ok {
 		n.log.Infof("t4: raft log compacted to %d (checkpoint seq=%d)", m.RaftIndex, m.LastSequence)
 	}
+}
+
+// raftStartFromCheckpoint gives a node with a fresh Raft log the state of
+// manifest/latest, or none. Whatever its data directory held, the log
+// will not continue it: lock mode data may end in a tail its cluster never
+// committed, and a Raft mode node that lost its log is a new member.
+func (n *Node) raftStartFromCheckpoint() error {
+	ctx, cancel := context.WithTimeout(n.bgCtx, 10*time.Minute)
+	defer cancel()
+	m, err := n.cp.ReadManifest(ctx, n.cfg.ObjectStore)
+	if err != nil {
+		return err
+	}
+	db := n.db.Load()
+	if m == nil {
+		if db.LastSequence() > 0 {
+			return fmt.Errorf("t4: %s holds data and no Raft log, and object storage no checkpoint to replace it; remove the directory", n.cfg.DataDir)
+		}
+		return nil
+	}
+	n.log.Infof("t4: new Raft member: starting from checkpoint %s (seq=%d raft index=%d)", m.CheckpointKey, m.LastSequence, m.RaftIndex)
+	_, err = n.restoreManifest(ctx, m, true)
+	return err
+}
+
+// raftCompactBase compacts the Raft log at its first entry, the founding
+// membership change, when the log starts on a state with entries in it
+// (seq): a lock mode cluster converted to Raft mode (t4 convert-to-raft).
+// The WAL uploader and a lagging node's restore read the sequence a log
+// starts from in its snapshot; without one it would be 0.
+func (n *Node) raftCompactBase(rn *raftnode.Node, seq int64) error {
+	data, err := json.Marshal(raftSnapshotData{Sequence: seq})
+	if err != nil {
+		return err
+	}
+	for rn.Applied() < 1 {
+		select {
+		case <-rn.Done():
+			return rn.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	_, err = rn.Compact(1, data)
+	return err
 }
 
 // raftRestore is raftnode's Restore: it brings this node to raft index

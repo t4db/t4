@@ -18,8 +18,8 @@ import (
 
 	"github.com/t4db/t4/internal/checkpoint"
 	"github.com/t4db/t4/internal/election"
-	"github.com/t4db/t4/internal/peer"
 	"github.com/t4db/t4/internal/metrics"
+	"github.com/t4db/t4/internal/peer"
 	"github.com/t4db/t4/internal/raftnode"
 	"github.com/t4db/t4/pkg/object"
 )
@@ -114,14 +114,19 @@ func checkConsensusMarker(ctx context.Context, cfg Config) error {
 		_ = rc.Close()
 		return true
 	}
+	m, err := checkpoint.New(nil).ReadManifest(ctx, cfg.ObjectStore)
+	if err != nil {
+		return fmt.Errorf("t4: read manifest: %w", err)
+	}
+	raftManifest := m != nil && m.Consensus == string(ConsensusRaft)
 	if cfg.Consensus == ConsensusRaft {
-		if exists(election.LockKey) || (!exists(raftClusterKey) && exists(checkpoint.ManifestKey)) {
-			return errors.New("t4: the object store holds a lock mode cluster; Raft mode cannot open it")
+		if exists(election.LockKey) || (m != nil && !raftManifest) {
+			return errors.New("t4: the object store holds a lock mode cluster; Raft mode cannot open it (see t4 convert-to-raft)")
 		}
 		return nil
 	}
-	if exists(raftClusterKey) {
-		return fmt.Errorf("t4: the object store holds a Raft mode cluster (%s); open it with Consensus %q", raftClusterKey, ConsensusRaft)
+	if exists(raftClusterKey) || raftManifest {
+		return fmt.Errorf("t4: the object store holds a Raft mode cluster; open it with Consensus %q", ConsensusRaft)
 	}
 	return nil
 }

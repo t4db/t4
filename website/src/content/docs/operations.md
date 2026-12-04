@@ -261,6 +261,38 @@ No manual registration or cluster membership changes are required.
 Close the nodes you want to remove. The remaining nodes continue without any configuration change. If the leader is
 among the removed nodes, a follower will take over.
 
+### Raft mode (experimental)
+
+With `--consensus raft` a majority of the nodes elects the leader and commits each write, using etcd's Raft library;
+object storage is off the write path ([design](https://github.com/t4db/t4/blob/main/docs/design/raft-mode.md)). The command is the multi-node one above plus
+that flag, on every node. What changes:
+
+- **Object storage down:** writes and linearizable reads go on. The leader uploads the WAL and checkpoints once it is
+  back. In lock mode the leader stops serving once its lock runs out.
+- **Failover:** about one election timeout (1 s) after the leader is lost, with no clock assumption.
+- **Availability:** a majority of the nodes must be up and connected: two of three, three of five. A cluster of one
+  works but tolerates nothing.
+- **Membership:** automatic. A new node joins as a learner and becomes a voter once caught up, up to five voters; a
+  node silent for 5 minutes is removed, never below three voters. A node that comes back without its data directory
+  joins as a new member. `t4_raft_members{role}` shows voters and learners.
+- **Not yet supported:** point-in-time restore and branching from a Raft mode cluster's object storage.
+
+A store belongs to one mode: lock mode nodes refuse a Raft mode store and the other way round.
+
+#### Converting a lock mode cluster
+
+Conversion is offline:
+
+1. Stop every node, the leader last, with SIGTERM. The leader uploads its whole WAL and releases the lock on the way
+   out.
+2. Run `t4 convert-to-raft` with the cluster's object store flags (`--s3-*`, encryption flags included). It rebuilds
+   the state from the latest checkpoint and the WAL after it, writes it as a Raft mode checkpoint, and deletes the
+   lock mode WAL and the lock. It refuses a lock still held, and a WAL that ends before what the last leader
+   committed; start that cluster and stop it cleanly, then run it again. `--tmp-dir` needs room for a copy of the
+   database.
+3. Start the nodes with `--consensus raft`. Each one starts from the converted checkpoint, replacing what its data
+   directory held.
+
 ---
 
 ## mTLS between peers
