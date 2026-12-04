@@ -225,6 +225,21 @@ metadata.
 | `t4 branch unfork` | `T4_S3_REGION` | `--s3-region` |
 | `t4 branch unfork` | `T4_S3_SECRET_ACCESS_KEY` | `--s3-secret-access-key` |
 | `t4 branch unfork` | `T4_S3_SESSION_TOKEN` | `--s3-session-token` |
+| `t4 convert-to-raft` | `T4_GCS_BUCKET` | `--gcs-bucket` |
+| `t4 convert-to-raft` | `T4_GCS_CREDENTIALS_FILE` | `--gcs-credentials-file` |
+| `t4 convert-to-raft` | `T4_GCS_ENDPOINT` | `--gcs-endpoint` |
+| `t4 convert-to-raft` | `T4_GCS_PREFIX` | `--gcs-prefix` |
+| `t4 convert-to-raft` | `T4_OBJECT_STORE_ENCRYPTION_KEY_ENV` | `--object-store-encryption-key-env` |
+| `t4 convert-to-raft` | `T4_OBJECT_STORE_ENCRYPTION_KEY_FILE` | `--object-store-encryption-key-file` |
+| `t4 convert-to-raft` | `T4_S3_ACCESS_KEY_ID` | `--s3-access-key-id` |
+| `t4 convert-to-raft` | `T4_S3_BUCKET` | `--s3-bucket` |
+| `t4 convert-to-raft` | `T4_S3_CA_BUNDLE` | `--s3-ca-bundle` |
+| `t4 convert-to-raft` | `T4_S3_ENDPOINT` | `--s3-endpoint` |
+| `t4 convert-to-raft` | `T4_S3_PREFIX` | `--s3-prefix` |
+| `t4 convert-to-raft` | `T4_S3_PROFILE` | `--s3-profile` |
+| `t4 convert-to-raft` | `T4_S3_REGION` | `--s3-region` |
+| `t4 convert-to-raft` | `T4_S3_SECRET_ACCESS_KEY` | `--s3-secret-access-key` |
+| `t4 convert-to-raft` | `T4_S3_SESSION_TOKEN` | `--s3-session-token` |
 | `t4 gc` | `T4_GCS_BUCKET` | `--gcs-bucket` |
 | `t4 gc` | `T4_GCS_CREDENTIALS_FILE` | `--gcs-credentials-file` |
 | `t4 gc` | `T4_GCS_ENDPOINT` | `--gcs-endpoint` |
@@ -395,6 +410,22 @@ Generated from the CLI flag definitions in Go. Run `go run ./hack/docgen` after 
 | `t4 branch unfork` | `--s3-region` | — | `T4_S3_REGION` | No | AWS region |
 | `t4 branch unfork` | `--s3-secret-access-key` | — | `T4_S3_SECRET_ACCESS_KEY` | No | AWS secret access key |
 | `t4 branch unfork` | `--s3-session-token` | — | `T4_S3_SESSION_TOKEN` | No | session token for temporary STS credentials; honored with --s3-access-key-id/--s3-secret-access-key |
+| `t4 convert-to-raft` | `--gcs-bucket` | — | `T4_GCS_BUCKET` | No | Google Cloud Storage bucket, reached over the GCS API; mutually exclusive with --s3-bucket |
+| `t4 convert-to-raft` | `--gcs-credentials-file` | — | `T4_GCS_CREDENTIALS_FILE` | No | service account key file; without it credentials come from Application Default Credentials, which is what workload identity on GKE provides |
+| `t4 convert-to-raft` | `--gcs-endpoint` | — | `T4_GCS_ENDPOINT` | No | custom GCS endpoint URL, for an emulator; requests are unauthenticated unless --gcs-credentials-file is also set |
+| `t4 convert-to-raft` | `--gcs-prefix` | — | `T4_GCS_PREFIX` | No | object name prefix inside the GCS bucket |
+| `t4 convert-to-raft` | `--object-store-encryption-key-env` | — | `T4_OBJECT_STORE_ENCRYPTION_KEY_ENV` | No | environment variable holding a 32-byte AES-256 object-store encryption key as raw bytes, hex, or base64 |
+| `t4 convert-to-raft` | `--object-store-encryption-key-file` | — | `T4_OBJECT_STORE_ENCRYPTION_KEY_FILE` | No | file containing a 32-byte AES-256 object-store encryption key as raw bytes, hex, or base64 |
+| `t4 convert-to-raft` | `--s3-access-key-id` | — | `T4_S3_ACCESS_KEY_ID` | No | t4 S3 access key ID; when set with --s3-secret-access-key, uses static credentials |
+| `t4 convert-to-raft` | `--s3-bucket` | — | `T4_S3_BUCKET` | No | S3 bucket |
+| `t4 convert-to-raft` | `--s3-ca-bundle` | — | `T4_S3_CA_BUNDLE` | No | PEM CA bundle file to trust for HTTPS to the S3 endpoint; use this for S3-compatible stores running behind a self-signed CA |
+| `t4 convert-to-raft` | `--s3-endpoint` | — | `T4_S3_ENDPOINT` | No | custom S3 endpoint URL, e.g. for S3-compatible stores |
+| `t4 convert-to-raft` | `--s3-prefix` | — | `T4_S3_PREFIX` | No | key prefix inside the S3 bucket |
+| `t4 convert-to-raft` | `--s3-profile` | — | `T4_S3_PROFILE` | No | enable the ambient AWS credentials chain (env vars → ~/.aws/credentials[profile] → EC2/EKS IMDS); SSO and AssumeRole profiles are not supported; use 'default' to opt in to the default profile |
+| `t4 convert-to-raft` | `--s3-region` | — | `T4_S3_REGION` | No | AWS region |
+| `t4 convert-to-raft` | `--s3-secret-access-key` | — | `T4_S3_SECRET_ACCESS_KEY` | No | AWS secret access key |
+| `t4 convert-to-raft` | `--s3-session-token` | — | `T4_S3_SESSION_TOKEN` | No | session token for temporary STS credentials; honored with --s3-access-key-id/--s3-secret-access-key |
+| `t4 convert-to-raft` | `--tmp-dir` | — | — | No | directory for rebuilding the database, which needs room for a copy of it; empty means the system temporary directory |
 | `t4 gc` | `--gcs-bucket` | — | `T4_GCS_BUCKET` | No | Google Cloud Storage bucket, reached over the GCS API; mutually exclusive with --s3-bucket |
 | `t4 gc` | `--gcs-credentials-file` | — | `T4_GCS_CREDENTIALS_FILE` | No | service account key file; without it credentials come from Application Default Credentials, which is what workload identity on GKE provides |
 | `t4 gc` | `--gcs-endpoint` | — | `T4_GCS_ENDPOINT` | No | custom GCS endpoint URL, for an emulator; requests are unauthenticated unless --gcs-credentials-file is also set |

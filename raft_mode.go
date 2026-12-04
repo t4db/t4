@@ -125,11 +125,20 @@ func (n *Node) startRaft(store object.Store) error {
 		nextID:    uint64(time.Now().UnixNano()),
 		started:   make(chan struct{}),
 	}
-	applied, err := n.db.Load().RaftApplied()
+	if fresh {
+		if err := n.raftStartFromCheckpoint(); err != nil {
+			return err
+		}
+	}
+	db := n.db.Load()
+	applied, err := db.RaftApplied()
 	if err != nil {
 		return err
 	}
 	r.applied = applied
+	// The state the log starts on: empty, or a checkpoint with no Raft
+	// entries applied yet, as a converted lock mode cluster's (see below).
+	baseSeq := db.LastSequence()
 	n.raft = r
 
 	self := n.raftSelf()
@@ -191,6 +200,15 @@ func (n *Node) startRaft(store object.Store) error {
 	}
 	r.node = rn
 	close(r.started)
+	// Only a node with a log of its own applies its first entry here; a
+	// fresh joiner gets a snapshot past it once a leader adds it.
+	if applied == 0 && baseSeq > 0 && (!fresh || len(bootstrap) > 0) {
+		if err := n.raftCompactBase(rn, baseSeq); err != nil {
+			rn.Stop()
+			_ = lis.Close()
+			return err
+		}
+	}
 	n.mu.Lock()
 	n.peerLis, n.peerGRPC = lis, srv
 	n.mu.Unlock()

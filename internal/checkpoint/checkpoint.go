@@ -115,6 +115,9 @@ type Manifest struct {
 	// RaftIndex, in Raft mode, is the Raft log index the checkpoint
 	// covers: every node may drop its log up to it.
 	RaftIndex uint64 `json:"raft_index,omitempty"`
+	// Consensus is "raft" for a Raft mode checkpoint (WriteDirAtRaftIndex),
+	// one a lock mode node must not open.
+	Consensus string `json:"consensus,omitempty"`
 }
 
 // ManifestKey is the fixed object storage key for the manifest.
@@ -312,16 +315,16 @@ func (mgr *Manager) WriteAtSequence(ctx context.Context, db *pebble.DB, store ob
 // can release it before this function runs; writes admitted afterwards cannot
 // leak into the checkpoint.
 func (mgr *Manager) WriteDir(ctx context.Context, cpDir string, store object.Store, term uint64, revision, sequence int64, lastWALKey string, ancestorStore object.Store, formatVersion uint32) error {
-	return mgr.writeDir(ctx, cpDir, store, term, revision, sequence, 0, lastWALKey, ancestorStore, formatVersion)
+	return mgr.writeDir(ctx, cpDir, store, term, revision, sequence, nil, lastWALKey, ancestorStore, formatVersion)
 }
 
 // WriteDirAtRaftIndex is WriteDir for Raft mode, recording in the manifest
 // the Raft log index the copy covers.
 func (mgr *Manager) WriteDirAtRaftIndex(ctx context.Context, cpDir string, store object.Store, term uint64, revision, sequence int64, raftIndex uint64, ancestorStore object.Store, formatVersion uint32) error {
-	return mgr.writeDir(ctx, cpDir, store, term, revision, sequence, raftIndex, "", ancestorStore, formatVersion)
+	return mgr.writeDir(ctx, cpDir, store, term, revision, sequence, &raftIndex, "", ancestorStore, formatVersion)
 }
 
-func (mgr *Manager) writeDir(ctx context.Context, cpDir string, store object.Store, term uint64, revision, sequence int64, raftIndex uint64, lastWALKey string, ancestorStore object.Store, formatVersion uint32) error {
+func (mgr *Manager) writeDir(ctx context.Context, cpDir string, store object.Store, term uint64, revision, sequence int64, raftIndex *uint64, lastWALKey string, ancestorStore object.Store, formatVersion uint32) error {
 	// Build known-SST sets from the previous checkpoint index (2 GETs) instead
 	// of issuing a LIST sst/ (which grows with bucket size). On a brand-new
 	// store there is no previous index, so both sets start empty and every SST
@@ -461,11 +464,12 @@ func (mgr *Manager) WriteDirWithRegistry(ctx context.Context, cpDir string, stor
 		return fmt.Errorf("checkpoint: walk: %w", err)
 	}
 
-	return mgr.writeIndex(ctx, store, term, revision, sequence, 0, lastWALKey, sstFiles, ancestorSSTFiles, metaFiles, formatVersion)
+	return mgr.writeIndex(ctx, store, term, revision, sequence, nil, lastWALKey, sstFiles, ancestorSSTFiles, metaFiles, formatVersion)
 }
 
 // writeIndex writes the checkpoint index JSON and updates manifest/latest.
-func (mgr *Manager) writeIndex(ctx context.Context, store object.Store, term uint64, revision, sequence int64, raftIndex uint64, lastWALKey string, sstFiles, ancestorSSTFiles, metaFiles []string, formatVersion uint32) error {
+// raftIndex is set for a Raft mode checkpoint.
+func (mgr *Manager) writeIndex(ctx context.Context, store object.Store, term uint64, revision, sequence int64, raftIndex *uint64, lastWALKey string, sstFiles, ancestorSSTFiles, metaFiles []string, formatVersion uint32) error {
 	indexKey := CheckpointIndexKey(term, revision)
 	idx := &CheckpointIndex{
 		FormatVersion:    formatVersion,
@@ -491,7 +495,9 @@ func (mgr *Manager) writeIndex(ctx context.Context, store object.Store, term uin
 		LastSequence:  sequence,
 		Term:          term,
 		LastWALKey:    lastWALKey,
-		RaftIndex:     raftIndex,
+	}
+	if raftIndex != nil {
+		m.RaftIndex, m.Consensus = *raftIndex, "raft"
 	}
 	return mgr.WriteManifest(ctx, store, m)
 }
