@@ -373,6 +373,10 @@ func (n *Node) raftRestore(data []byte, index uint64) error {
 	if err != nil {
 		return err
 	}
+	// A checkpoint flushing and copying the database (raftCheckpoint) must
+	// not meet it closed and replaced.
+	n.raft.applyMu.Lock()
+	defer n.raft.applyMu.Unlock()
 	applied, err := n.db.Load().RaftApplied()
 	if err != nil || applied >= index {
 		return err
