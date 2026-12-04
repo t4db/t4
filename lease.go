@@ -204,7 +204,7 @@ func (n *Node) leaseDeadline(now time.Time) time.Time {
 // other roles have no lease and pass.
 func (n *Node) checkLease() error {
 	// shortcut: a Raft leader takes its role as confirmation; reads confirm
-	// it with a read index in design phase 4.
+	// it with a read index in design phase 5.
 	if n.raft != nil || n.loadRole() != roleLeader {
 		return nil
 	}

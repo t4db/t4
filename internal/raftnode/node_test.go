@@ -44,12 +44,17 @@ func (m *member) StepRaft(ctx context.Context, data []byte) error {
 	return n.StepRaft(ctx, data)
 }
 
+func (m *member) JoinRaft(context.Context, *peer.RaftJoinRequest) error {
+	return errors.New("not used")
+}
+
 func (m *member) apply(ents []*pb.Entry) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, e := range ents {
-		if e.GetIndex() != m.applied+1 {
-			return fmt.Errorf("applied %d after %d", e.GetIndex(), m.applied)
+		// A restart hands the log back from its start.
+		if e.GetIndex() <= m.applied {
+			continue
 		}
 		m.applied = e.GetIndex()
 		if len(e.GetData()) > 0 {
@@ -68,19 +73,24 @@ func (m *member) state() (uint64, []string) {
 type cluster struct {
 	t       *testing.T
 	members []*member
-	peers   map[uint64]string
+	// founders are the voters a new cluster starts with.
+	founders []Member
 }
 
-func newCluster(t *testing.T, size int) *cluster {
-	c := &cluster{t: t, peers: map[uint64]string{}}
+// newCluster starts size nodes, the first founders of them founding the
+// cluster and the rest started empty, to be added.
+func newCluster(t *testing.T, size, founders int) *cluster {
+	c := &cluster{t: t}
 	for i := range size {
 		lis, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		m := &member{id: ID(fmt.Sprintf("n%d", i)), addr: lis.Addr().String(), dir: t.TempDir(), lis: lis}
+		m := &member{id: uint64(i + 1), addr: lis.Addr().String(), dir: t.TempDir(), lis: lis}
 		c.members = append(c.members, m)
-		c.peers[m.id] = m.addr
+		if i < founders {
+			c.founders = append(c.founders, Member{ID: m.id, Name: fmt.Sprintf("n%d", i), Addr: m.addr})
+		}
 	}
 	for _, m := range c.members {
 		c.serve(m)
@@ -108,9 +118,16 @@ func (c *cluster) serve(m *member) {
 }
 
 func (c *cluster) start(m *member) {
-	applied, _ := m.state()
+	addrs := map[uint64]string{}
+	var bootstrap []Member
+	for _, f := range c.founders {
+		addrs[f.ID] = f.Addr
+		if f.ID == m.id {
+			bootstrap = c.founders
+		}
+	}
 	n, err := Start(Config{
-		ID: m.id, Peers: c.peers, Dir: m.dir, Applied: applied,
+		ID: m.id, Bootstrap: bootstrap, Addrs: addrs, Dir: m.dir,
 		Tick: 10 * time.Millisecond, Apply: m.apply, Logger: quiet,
 	})
 	if err != nil {
@@ -132,29 +149,14 @@ func (c *cluster) stop(m *member) {
 	}
 }
 
-// leader waits until the running members agree on a leader and returns it.
+// leader waits until a running member leads and returns it.
 func (c *cluster) leader() *member {
 	c.t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		var lead uint64
-		agree := true
 		for _, m := range c.members {
-			n := m.node.Load()
-			if n == nil {
-				continue
-			}
-			if l := n.Leader(); l == 0 || (lead != 0 && l != lead) {
-				agree = false
-			} else {
-				lead = l
-			}
-		}
-		if agree && lead != 0 {
-			for _, m := range c.members {
-				if m.id == lead && m.node.Load() != nil {
-					return m
-				}
+			if n := m.node.Load(); n != nil && n.Status().RaftState == raft.StateLeader {
+				return m
 			}
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -219,7 +221,7 @@ func values(prefix string, n int) []string {
 }
 
 func TestClusterCommitsInOrder(t *testing.T) {
-	c := newCluster(t, 3)
+	c := newCluster(t, 3, 3)
 	c.leader()
 	var want []string
 	for i := range 3 {
@@ -238,7 +240,7 @@ func TestClusterCommitsInOrder(t *testing.T) {
 }
 
 func TestLeaderFailoverAndRestart(t *testing.T) {
-	c := newCluster(t, 3)
+	c := newCluster(t, 3, 3)
 	old := c.leader()
 	before := values("a", 20)
 	c.propose(old, before...)
@@ -271,7 +273,7 @@ func TestLeaderFailoverAndRestart(t *testing.T) {
 }
 
 func TestMinorityCannotCommit(t *testing.T) {
-	c := newCluster(t, 3)
+	c := newCluster(t, 3, 3)
 	lead := c.leader()
 	c.propose(lead, "x")
 	c.waitApplied([]string{"x"}, c.members...)
@@ -300,4 +302,90 @@ func TestMinorityCannotCommit(t *testing.T) {
 	if l := left.node.Load().Leader(); l != 0 {
 		t.Fatalf("a lone node follows %x", l)
 	}
+}
+
+// waitMembership waits until every running member among voters and
+// learners, given by index into c.members, has applied them.
+func (c *cluster) waitMembership(voters, learners []int) {
+	c.t.Helper()
+	ids := func(idx []int) []uint64 {
+		var out []uint64
+		for _, i := range idx {
+			out = append(out, c.members[i].id)
+		}
+		slices.Sort(out)
+		return out
+	}
+	of := func(ms []Member) []uint64 {
+		var out []uint64
+		for _, m := range ms {
+			out = append(out, m.ID)
+		}
+		slices.Sort(out)
+		return out
+	}
+	wantV, wantL := ids(voters), ids(learners)
+	deadline := time.Now().Add(10 * time.Second)
+	for _, i := range append(slices.Clone(voters), learners...) {
+		m := c.members[i]
+		n := m.node.Load()
+		if n == nil {
+			continue
+		}
+		for {
+			got := n.Membership()
+			if slices.Equal(of(got.Voters), wantV) && slices.Equal(of(got.Learners), wantL) {
+				break
+			}
+			if time.Now().After(deadline) {
+				c.t.Fatalf("node %x has voters %v learners %v, want %v %v", m.id, of(got.Voters), of(got.Learners), wantV, wantL)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
+// change proposes cc through the leader until every member applied want.
+func (c *cluster) change(cc *pb.ConfChange, voters, learners []int) {
+	c.t.Helper()
+	if err := c.leader().node.Load().ProposeMembership(context.Background(), cc); err != nil {
+		c.t.Fatal(err)
+	}
+	c.waitMembership(voters, learners)
+}
+
+// TestMembershipGrowsFromOneNode: a cluster founded by one node takes in two
+// empty ones as learners, then voters, and survives losing its founder.
+func TestMembershipGrowsFromOneNode(t *testing.T) {
+	c := newCluster(t, 3, 1)
+	c.waitMembership([]int{0}, nil)
+	c.propose(c.leader(), "a")
+
+	m1 := Member{ID: c.members[1].id, Name: "n1", Addr: c.members[1].addr}
+	m2 := Member{ID: c.members[2].id, Name: "n2", Addr: c.members[2].addr}
+	c.change(&pb.ConfChange{Type: pb.ConfChangeType_ConfChangeAddLearnerNode.Enum(), NodeId: &m1.ID, Context: m1.Context()}, []int{0}, []int{1})
+	c.change(&pb.ConfChange{Type: pb.ConfChangeType_ConfChangeAddLearnerNode.Enum(), NodeId: &m2.ID, Context: m2.Context()}, []int{0}, []int{1, 2})
+	c.waitApplied([]string{"a"}, c.members...)
+	c.change(&pb.ConfChange{Type: pb.ConfChangeType_ConfChangeAddNode.Enum(), NodeId: &m1.ID}, []int{0, 1}, []int{2})
+	c.change(&pb.ConfChange{Type: pb.ConfChangeType_ConfChangeAddNode.Enum(), NodeId: &m2.ID}, []int{0, 1, 2}, nil)
+	if got := c.members[2].node.Load().Membership().Voters; !slices.ContainsFunc(got, func(m Member) bool { return m.Addr == c.members[0].addr && m.Name == "n0" }) {
+		t.Fatalf("a joiner does not know the founder: %+v", got)
+	}
+
+	c.stop(c.members[0])
+	lead := c.leader()
+	c.propose(lead, "b")
+	c.waitApplied([]string{"a", "b"}, c.members[1], c.members[2])
+
+	// The founder restarts from its log, membership included.
+	c.serve(c.members[0])
+	c.start(c.members[0])
+	c.waitMembership([]int{0, 1, 2}, nil)
+	c.waitApplied([]string{"a", "b"}, c.members...)
+
+	// A removed node stops counting.
+	c.change(&pb.ConfChange{Type: pb.ConfChangeType_ConfChangeRemoveNode.Enum(), NodeId: &m2.ID}, []int{0, 1}, nil)
+	c.stop(c.members[2])
+	c.propose(c.leader(), "c")
+	c.waitApplied([]string{"a", "b", "c"}, c.members[0], c.members[1])
 }

@@ -1,15 +1,17 @@
 // Package raftnode runs Raft mode's consensus: etcd's Raft library, its log
 // in internal/raftlog, and the peer.Raft stream between nodes. It hands
 // committed entries to the caller in order and knows nothing of what they
-// hold.
+// hold. Membership is in the log: the first entries of a new cluster add its
+// founding voters, and later changes are proposed by the caller.
 package raftnode
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
-	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -23,43 +25,86 @@ import (
 	"github.com/t4db/t4/internal/raftlog"
 )
 
+// Member is a node of the cluster as its membership changes record it.
+type Member struct {
+	ID   uint64 `json:"-"`
+	Name string `json:"name"`
+	Addr string `json:"addr"`
+}
+
+// Context encodes m for a membership change.
+func (m Member) Context() []byte {
+	b, _ := json.Marshal(m)
+	return b
+}
+
+// Membership is the cluster's voters and learners.
+type Membership struct {
+	Voters   []Member
+	Learners []Member
+}
+
 // Config configures a Node.
 type Config struct {
-	// ID is this node's Raft ID; see ID.
+	// ID is this node's Raft ID; see LoadID.
 	ID uint64
-	// Peers maps the Raft ID of every member, this node included, to its
-	// peer address. Membership is static.
-	Peers map[uint64]string
+	// Bootstrap, on a first start (an empty Raft log), founds a new
+	// cluster with these voters, this node among them. Empty, the node
+	// starts with no membership and waits for a leader to add it.
+	Bootstrap []Member
+	// Addrs seeds peer addresses before the log names them.
+	Addrs map[uint64]string
 	// Dir holds the Raft log.
 	Dir string
-	// Applied is the index of the last entry the caller applied before a
-	// restart; entries up to it are not handed to Apply again.
-	Applied uint64
 	// Tick is the Raft tick; default 100 ms.
 	Tick time.Duration
 	// ElectionTicks is the election timeout in ticks; default 10.
 	ElectionTicks int
-	// Apply receives committed entries in log order, empty ones included
-	// (a new leader's first entry). An error stops the node.
+	// Apply receives committed entries, other than membership changes, in
+	// log order, empty ones included (a new leader's first entry). On a
+	// restart it receives them again from the start of the log; the caller
+	// skips what it already applied. An error stops the node.
 	Apply func([]*pb.Entry) error
 	// OnLeader, if set, is told the leader and term whenever the leader
 	// this node knows of changes (0 for none), before the entries of the
 	// same Ready are applied. It runs on the Ready loop and must not block.
 	OnLeader func(lead, term uint64)
+	// OnMembership, if set, is told the membership after each change is
+	// applied. It runs on the Ready loop and must not block.
+	OnMembership func(Membership)
 	// ClientTLS secures connections to peers; nil means plaintext.
 	ClientTLS credentials.TransportCredentials
 	// Logger receives the Raft library's logs; nil means its default.
 	Logger raft.Logger
 }
 
-// ID derives a Raft ID from a T4 node ID.
-func ID(nodeID string) uint64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(nodeID))
-	if id := h.Sum64(); id != 0 {
-		return id
+// LoadID returns the Raft ID of the node whose Raft log is in dir, and
+// whether that log is empty. A node gets a random ID the first time, so
+// one that comes back without its log is a new member, as in etcd: as the
+// old one it would vote again in terms it voted in, and hold less than the
+// leader believes.
+func LoadID(dir string) (id uint64, fresh bool, err error) {
+	s, err := raftlog.Open(dir)
+	if err != nil {
+		return 0, false, err
 	}
-	return 1
+	defer func() { _ = s.Close() }()
+	if id, err = s.ID(); err != nil {
+		return 0, false, err
+	}
+	for id == 0 {
+		var b [8]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return 0, false, err
+		}
+		id = binary.BigEndian.Uint64(b[:])
+		if id != 0 {
+			if err := s.SetID(id); err != nil {
+				return 0, false, err
+			}
+		}
+	}
+	return id, s.Empty(), nil
 }
 
 // Node is one member of a Raft mode cluster.
@@ -70,6 +115,10 @@ type Node struct {
 	tr    *transport
 
 	leader atomic.Uint64
+
+	mu      sync.Mutex
+	conf    *pb.ConfState
+	members map[uint64]Member
 
 	stopOnce sync.Once
 	stopc    chan struct{}
@@ -82,11 +131,11 @@ func Start(cfg Config) (*Node, error) {
 	if cfg.ID == 0 {
 		return nil, errors.New("raftnode: ID is 0")
 	}
-	if _, ok := cfg.Peers[cfg.ID]; !ok {
-		return nil, fmt.Errorf("raftnode: ID %x is not among the peers", cfg.ID)
-	}
 	if cfg.Apply == nil {
 		return nil, errors.New("raftnode: no Apply")
+	}
+	if len(cfg.Bootstrap) > 0 && !slices.ContainsFunc(cfg.Bootstrap, func(m Member) bool { return m.ID == cfg.ID }) {
+		return nil, fmt.Errorf("raftnode: bootstrap voters do not include %x", cfg.ID)
 	}
 	if cfg.Tick == 0 {
 		cfg.Tick = 100 * time.Millisecond
@@ -94,22 +143,15 @@ func Start(cfg Config) (*Node, error) {
 	if cfg.ElectionTicks == 0 {
 		cfg.ElectionTicks = 10
 	}
-	voters := slices.Sorted(maps.Keys(cfg.Peers))
-	store, err := raftlog.Open(cfg.Dir, voters)
+	store, err := raftlog.Open(cfg.Dir)
 	if err != nil {
 		return nil, err
-	}
-	_, cs, _ := store.InitialState()
-	if have := slices.Sorted(slices.Values(cs.GetVoters())); !slices.Equal(have, voters) {
-		_ = store.Close()
-		return nil, fmt.Errorf("raftnode: the Raft log's members %x differ from the configured %x", have, voters)
 	}
 	rc := &raft.Config{
 		ID:                        cfg.ID,
 		ElectionTick:              cfg.ElectionTicks,
 		HeartbeatTick:             1,
 		Storage:                   store,
-		Applied:                   cfg.Applied,
 		MaxSizePerMsg:             1 << 20,
 		MaxInflightMsgs:           256,
 		MaxUncommittedEntriesSize: 1 << 30,
@@ -119,19 +161,35 @@ func Start(cfg Config) (*Node, error) {
 		// one made on a node that is no longer leader must fail there, not
 		// reach the new leader.
 		DisableProposalForwarding: true,
+		StepDownOnRemoval:         true,
 		ReadOnlyOption:            raft.ReadOnlySafe,
 		Logger:                    cfg.Logger,
 	}
 	n := &Node{
-		cfg:   cfg,
-		store: store,
-		stopc: make(chan struct{}),
-		done:  make(chan struct{}),
+		cfg:     cfg,
+		store:   store,
+		conf:    &pb.ConfState{},
+		members: map[uint64]Member{},
+		stopc:   make(chan struct{}),
+		done:    make(chan struct{}),
 	}
-	// The storage holds the membership, so a first start and a restart
-	// are the same.
-	n.raft = raft.RestartNode(rc)
-	n.tr = newTransport(cfg.ID, cfg.Peers, cfg.ClientTLS, n.raft)
+	// The membership a restart starts from is the snapshot's; the changes
+	// after it come back through the Ready loop, applied again.
+	_, cs, _ := store.InitialState()
+	n.conf = cs
+	if store.Empty() && len(cfg.Bootstrap) > 0 {
+		peers := make([]raft.Peer, len(cfg.Bootstrap))
+		for i, m := range cfg.Bootstrap {
+			peers[i] = raft.Peer{ID: m.ID, Context: m.Context()}
+		}
+		n.raft = raft.StartNode(rc, peers)
+	} else {
+		n.raft = raft.RestartNode(rc)
+	}
+	n.tr = newTransport(cfg.ID, cfg.ClientTLS, n.raft)
+	for id, addr := range cfg.Addrs {
+		n.tr.setAddr(id, addr)
+	}
 	go n.run()
 	return n, nil
 }
@@ -167,20 +225,86 @@ func (n *Node) handle(rd raft.Ready) error {
 	}
 	n.tr.send(rd.Messages)
 	if !raft.IsEmptySnap(rd.Snapshot) {
-		// shortcut: no snapshots until a node can restore a checkpoint (phase 5).
+		// shortcut: no snapshots until a node can restore a checkpoint (design phase 6).
 		return fmt.Errorf("raftnode: snapshot at %d received; restoring one is not implemented", rd.Snapshot.GetMetadata().GetIndex())
 	}
-	for _, e := range rd.CommittedEntries {
-		if e.GetType() != pb.EntryType_EntryNormal {
-			return fmt.Errorf("raftnode: entry %d is a membership change; membership is static", e.GetIndex())
+	var normal []*pb.Entry
+	flush := func() error {
+		if len(normal) == 0 {
+			return nil
 		}
-	}
-	if len(rd.CommittedEntries) > 0 {
-		if err := n.cfg.Apply(rd.CommittedEntries); err != nil {
+		err := n.cfg.Apply(normal)
+		normal = nil
+		if err != nil {
 			return fmt.Errorf("raftnode: apply: %w", err)
 		}
+		return nil
 	}
-	return nil
+	for _, e := range rd.CommittedEntries {
+		switch e.GetType() {
+		case pb.EntryType_EntryNormal:
+			normal = append(normal, e)
+		case pb.EntryType_EntryConfChange:
+			if err := flush(); err != nil {
+				return err
+			}
+			cc := &pb.ConfChange{}
+			if err := proto.Unmarshal(e.GetData(), cc); err != nil {
+				return fmt.Errorf("raftnode: decode membership change %d: %w", e.GetIndex(), err)
+			}
+			n.applyConfChange(cc)
+		default:
+			return fmt.Errorf("raftnode: entry %d has type %v, which this node does not propose", e.GetIndex(), e.GetType())
+		}
+	}
+	return flush()
+}
+
+func (n *Node) applyConfChange(cc *pb.ConfChange) {
+	cs := n.raft.ApplyConfChange(cc)
+	id := cc.GetNodeId()
+	n.mu.Lock()
+	n.conf = cs
+	switch cc.GetType() {
+	case pb.ConfChangeType_ConfChangeAddNode, pb.ConfChangeType_ConfChangeAddLearnerNode:
+		// A promotion carries no context: the member keeps its address.
+		if m := (Member{}); len(cc.GetContext()) > 0 && json.Unmarshal(cc.GetContext(), &m) == nil {
+			m.ID = id
+			n.members[id] = m
+			if id != n.cfg.ID {
+				n.tr.setAddr(id, m.Addr)
+			}
+		}
+	case pb.ConfChangeType_ConfChangeRemoveNode:
+		delete(n.members, id)
+		if id != n.cfg.ID {
+			n.tr.remove(id)
+		}
+	}
+	n.mu.Unlock()
+	if n.cfg.OnMembership != nil {
+		n.cfg.OnMembership(n.Membership())
+	}
+}
+
+// Membership returns the membership this node has applied.
+func (n *Node) Membership() Membership {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	member := func(id uint64) Member {
+		if m, ok := n.members[id]; ok {
+			return m
+		}
+		return Member{ID: id}
+	}
+	var m Membership
+	for _, id := range n.conf.GetVoters() {
+		m.Voters = append(m.Voters, member(id))
+	}
+	for _, id := range n.conf.GetLearners() {
+		m.Learners = append(m.Learners, member(id))
+	}
+	return m
 }
 
 // Propose asks the cluster to commit data. It returns once this node, as
@@ -190,14 +314,21 @@ func (n *Node) Propose(ctx context.Context, data []byte) error {
 	return n.raft.Propose(ctx, data)
 }
 
+// ProposeMembership proposes one membership change. Raft runs one at a
+// time: while one is pending, the next is dropped without an error, so the
+// caller checks Membership for the outcome.
+func (n *Node) ProposeMembership(ctx context.Context, cc *pb.ConfChange) error {
+	return n.raft.ProposeConfChange(ctx, cc)
+}
+
 // StepRaft takes a message from a peer (peer.RaftHandler).
 func (n *Node) StepRaft(ctx context.Context, data []byte) error {
 	m := &pb.Message{}
 	if err := proto.Unmarshal(data, m); err != nil {
 		return fmt.Errorf("raftnode: decode message: %w", err)
 	}
-	if _, ok := n.cfg.Peers[m.GetFrom()]; !ok || m.GetTo() != n.cfg.ID {
-		return fmt.Errorf("raftnode: message from %x to %x is not for this cluster", m.GetFrom(), m.GetTo())
+	if m.GetTo() != n.cfg.ID {
+		return fmt.Errorf("raftnode: message for %x reached %x", m.GetTo(), n.cfg.ID)
 	}
 	err := n.raft.Step(ctx, m)
 	if errors.Is(err, raft.ErrStopped) {

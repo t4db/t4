@@ -44,10 +44,10 @@ type Consensus string
 const (
 	// ConsensusLock: the leader holds a lock in object storage (default).
 	ConsensusLock Consensus = "lock"
-	// ConsensusRaft: a majority of InitialCluster elects the leader and
-	// commits each write (docs/design/raft-mode.md). In development: it does
-	// not use object storage yet, and reads are not linearizable on
-	// followers.
+	// ConsensusRaft: a majority of the voters elects the leader and commits
+	// each write; membership is automatic (docs/design/raft-mode.md). In
+	// development: object storage only holds the cluster record, and reads
+	// are not linearizable on followers.
 	ConsensusRaft Consensus = "raft"
 )
 
@@ -239,13 +239,9 @@ type Config struct {
 	// ObjectStore must also be configured (it hosts the leader lock).
 
 	// Consensus picks how the leader is chosen and writes committed.
-	// Default: ConsensusLock.
+	// Default: ConsensusLock. Raft mode needs ObjectStore, where members
+	// find each other, and a NodeID that is unique and stable.
 	Consensus Consensus
-
-	// InitialCluster lists every member of a Raft mode cluster, this node
-	// included, as NodeID → peer address. Required in Raft mode, and the
-	// same on every member.
-	InitialCluster map[string]string
 
 	// NodeID is a stable, unique identifier for this node.
 	// Defaults to the machine hostname.

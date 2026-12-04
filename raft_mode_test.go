@@ -4,31 +4,48 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/t4db/t4/internal/election"
+	"github.com/t4db/t4/internal/raftnode"
 	"github.com/t4db/t4/internal/wal"
+	"github.com/t4db/t4/pkg/object"
 )
 
-// raftCluster is an in-process Raft mode cluster.
+// raftCluster is an in-process Raft mode cluster on a shared object store.
 type raftCluster struct {
-	t       *testing.T
-	members map[string]string // NodeID → peer address
-	dirs    map[string]string
-	nodes   map[string]*Node
+	t     *testing.T
+	store *object.Mem
+	addrs map[string]string // NodeID → peer address
+	dirs  map[string]string
+	nodes map[string]*Node
 }
 
+// newRaftCluster opens size nodes at once; one founds the cluster and the
+// others join it. It waits until all are voters.
 func newRaftCluster(t *testing.T, size int) *raftCluster {
-	c := &raftCluster{t: t, members: map[string]string{}, dirs: map[string]string{}, nodes: map[string]*Node{}}
+	c := newEmptyRaftCluster(t)
 	for i := range size {
-		id := fmt.Sprintf("n%d", i)
-		c.members[id] = freeAddrLocal(t)
-		c.dirs[id] = t.TempDir()
+		c.add(fmt.Sprintf("n%d", i))
 	}
-	for id := range c.members {
-		c.open(id)
+	c.waitVoters(size)
+	return c
+}
+
+func newEmptyRaftCluster(t *testing.T) *raftCluster {
+	for v, d := range map[*time.Duration]time.Duration{&raftMembershipTick: 100 * time.Millisecond, &raftJoinRetry: 100 * time.Millisecond} {
+		old := *v
+		*v = d
+		t.Cleanup(func() { *v = old })
 	}
+	c := &raftCluster{t: t, store: object.NewMem(), addrs: map[string]string{}, dirs: map[string]string{}, nodes: map[string]*Node{}}
+	// Cleanups run last first: the nodes close before their directories,
+	// which Windows cannot remove while files in them are open.
+	_ = t.TempDir()
 	t.Cleanup(func() {
 		for id := range c.nodes {
 			c.close(id)
@@ -37,13 +54,21 @@ func newRaftCluster(t *testing.T, size int) *raftCluster {
 	return c
 }
 
+// add opens a new node.
+func (c *raftCluster) add(id string) {
+	c.t.Helper()
+	c.addrs[id] = freeAddrLocal(c.t)
+	c.dirs[id] = c.t.TempDir()
+	c.open(id)
+}
+
 func (c *raftCluster) open(id string) {
 	c.t.Helper()
 	n, err := Open(Config{
 		Consensus:      ConsensusRaft,
-		InitialCluster: c.members,
+		ObjectStore:    c.store,
 		NodeID:         id,
-		PeerListenAddr: c.members[id],
+		PeerListenAddr: c.addrs[id],
 		DataDir:        c.dirs[id],
 		Logger:         NoopLogger,
 	})
@@ -59,6 +84,48 @@ func (c *raftCluster) close(id string) {
 		c.t.Errorf("close %s: %v", id, err)
 	}
 	delete(c.nodes, id)
+}
+
+// waitMembers waits until every open node has applied exactly voters and
+// learners, by NodeID.
+func (c *raftCluster) waitMembers(voters, learners []string) {
+	c.t.Helper()
+	names := func(ms []raftnode.Member) []string {
+		var out []string
+		for _, m := range ms {
+			out = append(out, m.Name)
+		}
+		slices.Sort(out)
+		return out
+	}
+	slices.Sort(voters)
+	slices.Sort(learners)
+	deadline := time.Now().Add(15 * time.Second)
+	for id, n := range c.nodes {
+		for {
+			m := n.raft.node.Membership()
+			if slices.Equal(names(m.Voters), voters) && slices.Equal(names(m.Learners), learners) {
+				break
+			}
+			if time.Now().After(deadline) {
+				c.t.Fatalf("%s: voters %v learners %v, want %v %v", id, names(m.Voters), names(m.Learners), voters, learners)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+}
+
+// waitVoters waits until every open node is a voter, and sees all of them.
+func (c *raftCluster) waitVoters(size int) {
+	c.t.Helper()
+	var all []string
+	for id := range c.nodes {
+		all = append(all, id)
+	}
+	if len(all) != size {
+		c.t.Fatalf("%d nodes open, want %d", len(all), size)
+	}
+	c.waitMembers(all, nil)
 }
 
 // leader waits until exactly one open node takes writes and returns its ID.
@@ -124,7 +191,7 @@ func TestRaftModeWritesReachEveryNode(t *testing.T) {
 	want := map[string]string{}
 	var rev int64
 	for i := range 30 {
-		for id := range c.members {
+		for id := range c.addrs {
 			k := fmt.Sprintf("k-%s-%d", id, i)
 			// Through followers too: they forward to the leader.
 			rev = max(rev, c.put(id, k, "v"))
@@ -142,7 +209,7 @@ func TestRaftModeWritesReachEveryNode(t *testing.T) {
 	if _, err := c.nodes[lead].Create(ctx, "k-n0-0", []byte("x"), 0); !errors.Is(err, ErrKeyExists) {
 		t.Fatalf("create of an existing key: %v", err)
 	}
-	for id := range c.members {
+	for id := range c.addrs {
 		if id == lead {
 			continue
 		}
@@ -184,7 +251,7 @@ func TestRaftModeLeaderFailover(t *testing.T) {
 		wg    sync.WaitGroup
 		stop  = make(chan struct{})
 	)
-	for id := range c.members {
+	for id := range c.addrs {
 		if id == old {
 			continue
 		}
@@ -254,10 +321,10 @@ func TestRaftModeRestartAll(t *testing.T) {
 		rev = c.put(c.leader(), k, k)
 		want[k] = k
 	}
-	for id := range c.members {
+	for id := range c.addrs {
 		c.close(id)
 	}
-	for id := range c.members {
+	for id := range c.addrs {
 		c.open(id)
 	}
 	c.converge(rev, want)
@@ -271,7 +338,7 @@ func TestRaftModeMinorityRefusesWrites(t *testing.T) {
 	lead := c.leader()
 	c.put(lead, "a", "1")
 	var left string
-	for id := range c.members {
+	for id := range c.addrs {
 		if left == "" && id != lead {
 			left = id
 			continue
@@ -354,4 +421,167 @@ func TestRaftModeSkipsStaleEntries(t *testing.T) {
 		t.Fatalf("put after rearm at revision %d, want 3", rev)
 	}
 	c.converge(3, map[string]string{"a": "1", "b": "2", "c": "3"})
+}
+
+// TestRaftModeMembershipGrows: a node started alone founds the cluster;
+// nodes started later join as learners, become voters, and the cluster
+// record lists them.
+func TestRaftModeMembershipGrows(t *testing.T) {
+	c := newEmptyRaftCluster(t)
+	c.add("n0")
+	c.waitMembers([]string{"n0"}, nil)
+	c.put(c.leader(), "a", "1")
+	c.add("n1")
+	c.add("n2")
+	c.waitVoters(3)
+	rev := c.put("n2", "b", "2")
+	c.converge(rev, map[string]string{"a": "1", "b": "2"})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rec, err := readRaftCluster(context.Background(), c.store)
+		if err == nil && rec != nil && len(rec.Members) == 3 && !slices.ContainsFunc(rec.Members, func(m raftClusterMember) bool { return !m.Voter }) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cluster record: %+v %v", rec, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestRaftModeRemovesGoneMemberAndTakesItBack: a voter gone longer than
+// raftMemberTimeout is removed while more than minAutoVoters remain, and
+// joins again, from its own log, when it comes back.
+func TestRaftModeRemovesGoneMemberAndTakesItBack(t *testing.T) {
+	old := raftMemberTimeout
+	raftMemberTimeout = time.Second
+	t.Cleanup(func() { raftMemberTimeout = old })
+	c := newRaftCluster(t, 4)
+
+	var gone string
+	for id := range c.nodes {
+		if id != c.leader() {
+			gone = id
+			break
+		}
+	}
+	c.close(gone)
+	var rest []string
+	for id := range c.nodes {
+		rest = append(rest, id)
+	}
+	c.waitMembers(rest, nil)
+	rev := c.put(c.leader(), "while-gone", "x")
+
+	c.open(gone)
+	c.waitVoters(4)
+	c.converge(rev, map[string]string{"while-gone": "x"})
+
+	// Never below three voters.
+	for _, id := range rest[:2] {
+		if id == c.leader() {
+			continue
+		}
+		c.close(id)
+		break
+	}
+	time.Sleep(3 * raftMemberTimeout)
+	if got := len(c.nodes[c.leader()].raft.node.Membership().Voters); got != 3 {
+		t.Fatalf("%d voters after losing one of four, want 3", got)
+	}
+}
+
+// TestRaftModeWipedMemberRejoins: a member that comes back without its
+// data is removed and added back empty, and catches up.
+func TestRaftModeWipedMemberRejoins(t *testing.T) {
+	c := newRaftCluster(t, 3)
+	rev := c.put(c.leader(), "a", "1")
+	var wiped string
+	for id := range c.nodes {
+		if id != c.leader() {
+			wiped = id
+			break
+		}
+	}
+	oldID := c.nodes[wiped].raft.id
+	c.close(wiped)
+	c.dirs[wiped] = t.TempDir()
+	c.open(wiped)
+	if c.nodes[wiped].raft.id == oldID {
+		t.Fatal("a wiped node kept its Raft ID")
+	}
+	c.waitVoters(3)
+	c.converge(rev, map[string]string{"a": "1"})
+	rev = c.put(wiped, "b", "2")
+	c.converge(rev, map[string]string{"a": "1", "b": "2"})
+}
+
+// TestConsensusModesKeepToTheirStores: neither mode opens a store the
+// other one writes.
+func TestConsensusModesKeepToTheirStores(t *testing.T) {
+	c := newRaftCluster(t, 1)
+	_, err := Open(Config{ObjectStore: c.store, DataDir: t.TempDir(), Logger: NoopLogger})
+	if err == nil || !strings.Contains(err.Error(), "Raft mode cluster") {
+		t.Fatalf("lock mode opened a Raft mode store: %v", err)
+	}
+
+	lockStore := object.NewMem()
+	if err := lockStore.Put(context.Background(), election.LockKey, strings.NewReader("{}")); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Open(Config{Consensus: ConsensusRaft, ObjectStore: lockStore, NodeID: "x", PeerListenAddr: freeAddrLocal(t), DataDir: t.TempDir(), Logger: NoopLogger})
+	if err == nil || !strings.Contains(err.Error(), "lock mode cluster") {
+		t.Fatalf("Raft mode opened a lock mode store: %v", err)
+	}
+}
+
+func TestNextRaftMembership(t *testing.T) {
+	now := time.Now()
+	start := now.Add(-time.Hour)
+	mem := func(voters, learners []uint64) raftnode.Membership {
+		var m raftnode.Membership
+		for _, id := range voters {
+			m.Voters = append(m.Voters, raftnode.Member{ID: id, Name: fmt.Sprint(id)})
+		}
+		for _, id := range learners {
+			m.Learners = append(m.Learners, raftnode.Member{ID: id, Name: fmt.Sprint(id)})
+		}
+		return m
+	}
+	seen := func(ids ...uint64) map[uint64]time.Time {
+		out := map[uint64]time.Time{}
+		for _, id := range ids {
+			out[id] = now
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name     string
+		cur      raftnode.Membership
+		match    map[uint64]uint64
+		seen     map[uint64]time.Time
+		caughtUp uint64
+		want     string
+	}{
+		{"caught-up learner promoted", mem([]uint64{1}, []uint64{2}), map[uint64]uint64{2: 10}, seen(1, 2), 10, "promote 2 to voter"},
+		{"behind learner waits", mem([]uint64{1}, []uint64{2}), map[uint64]uint64{2: 9}, seen(1, 2), 10, ""},
+		{"no promotion before a sample", mem([]uint64{1}, []uint64{2}), map[uint64]uint64{2: 10}, seen(1, 2), 0, ""},
+		{"voter cap", mem([]uint64{1, 2, 3, 4, 5}, []uint64{6}), map[uint64]uint64{6: 10}, seen(1, 2, 3, 4, 5, 6), 10, ""},
+		{"gone learner removed", mem([]uint64{1}, []uint64{2}), nil, seen(1), 10, "remove learner 2"},
+		{"gone voter removed above three", mem([]uint64{1, 2, 3, 4}, nil), nil, seen(1, 2, 3), 10, "remove voter 4"},
+		{"never below three voters", mem([]uint64{1, 2, 3}, nil), nil, seen(1, 2), 10, ""},
+		{"the leader is never removed", mem([]uint64{1, 2, 3, 4}, nil), nil, seen(2, 3, 4), 10, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, why := nextRaftMembership(1, tc.cur, tc.match, tc.seen, tc.caughtUp, start, now)
+			if why != tc.want {
+				t.Fatalf("got %q, want %q", why, tc.want)
+			}
+		})
+	}
+	// A member never heard since the leader started counts from then.
+	if _, why := nextRaftMembership(1, mem([]uint64{1, 2, 3, 4}, nil), nil, seen(1, 2, 3), 0, now.Add(-time.Second), now); why != "" {
+		t.Fatalf("removed a member right after the leader started: %q", why)
+	}
 }
