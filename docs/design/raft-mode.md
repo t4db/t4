@@ -26,7 +26,7 @@ uses it. Lock mode stays the default and its code paths are untouched.
 | Leader dies | An in-sync follower takes over in ~1.5 s (~1 s at 100 ms heartbeats) | A new leader in ~1–2 election timeouts (default 1 s) |
 | Nodes lost | Writes continue down to one node | Writes need a majority: 3 nodes tolerate 1, 5 tolerate 2 |
 | Members | Anyone who connects | Automatic: nodes join through object storage, as in lock mode |
-| Snapshots for lagging nodes | S3 checkpoint | The same S3 checkpoint |
+| Snapshots for lagging nodes | S3 checkpoint | S3 checkpoint and WAL |
 
 ## Design
 
@@ -189,13 +189,20 @@ which it reads at election. It has every committed entry after that in its
 Raft log, because a node compacts its Raft log only up to a checkpoint that
 object storage holds.
 
-### Snapshots are checkpoints
+### Snapshots point at object storage
 
-A Raft snapshot names a checkpoint in object storage: its manifest key,
-last sequence and Raft index. A follower that has fallen behind the
-leader's log restores that checkpoint from object storage
-(`restoreManifest`, as a follower resync does today) and continues from the
-log. No node streams its database to another.
+A follower that has fallen behind the leader's log gets a Raft snapshot of
+what the leader has applied: its index, the membership at that index, and
+the sequence of its last entry. The follower restores the latest
+checkpoint if it is behind it (`restoreManifest`, as a follower resync does
+today), replays the WAL segments after it up to exactly that sequence, and
+continues from the log. If object storage does not reach that sequence yet,
+the follower retries until the leader's uploads do. No node streams its
+database to another.
+
+The leader builds the snapshot when it sends one, as etcd does, not when
+it compacts: a node added after the last compaction must be in the
+snapshot's membership, or Raft refuses it.
 
 Each node compacts its Raft log up to the latest checkpoint whose upload has
 finished. The checkpoint records the Raft index it covers, because Pebble
@@ -273,7 +280,7 @@ Raft mode node refuses a store with a `leader-lock` or, without
   - leader kill: a new leader within ~2 s, no acknowledged write lost;
   - minority partition: the minority refuses writes and linearizable reads;
   - all nodes restart: state comes back from the Raft log and Pebble;
-  - a wiped node rejoins from a checkpoint snapshot;
+  - a wiped node rejoins from a snapshot (checkpoint and WAL);
   - the `raft.Storage` contract (truncation, `Term(FirstIndex-1)`,
     `ErrCompacted`, restart).
 - **Robustness and Jepsen** with a `--consensus raft` flag: every workload
@@ -292,8 +299,8 @@ Raft mode node refuses a store with a `leader-lock` or, without
 4. **Membership:** founding and joining through `raft/cluster`, promotion,
    removal, the mode guard.
 5. **Reads:** read index, lease keepalives, the lease expiry loop.
-6. **Object storage:** leader-only jobs, snapshot as checkpoint, Raft log
-   compaction.
+6. **Object storage:** leader-only jobs, snapshots from object storage,
+   Raft log compaction.
 7. **Tests in CI:** robustness, Jepsen and conformance in Raft mode, nightly
    first.
 8. **Later:** converting a lock mode cluster, a t4pg flag.
