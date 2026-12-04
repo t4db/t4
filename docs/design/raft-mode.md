@@ -303,11 +303,17 @@ Raft mode node refuses a store with a `leader-lock` or, without
    Raft log compaction.
 7. **Tests in CI:** robustness, Jepsen and conformance in Raft mode, nightly
    first.
-8. **Later:** converting a lock mode cluster, a t4pg flag.
+8. **Converting a lock mode cluster,** offline, and a t4pg flag. After a
+   clean shutdown the last leader has uploaded its whole WAL and released
+   the lock, recording how far it committed. `t4 convert-to-raft` rebuilds
+   the state from the latest checkpoint and that WAL, checks it reaches
+   the lock's record, and writes it as a Raft mode checkpoint at Raft index
+   0; then it deletes the lock mode WAL and the lock. Each Raft node starts
+   from that checkpoint, replacing its data directory, which may end in a
+   tail the lock mode cluster never committed. A manifest records the mode
+   that wrote it, and each mode refuses the other's.
 
 ## Open questions
 
-- **Converting a lock mode cluster:** start Raft from the latest checkpoint
-  and WAL at a clean shutdown, or leave it to backup and restore?
 - **`ReadOnlyLeaseBased`:** worth offering for read latency, given it brings
   back a clock assumption?
