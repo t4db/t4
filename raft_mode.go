@@ -50,6 +50,14 @@ type raftState struct {
 
 	recordMu sync.Mutex // serializes raftWriteRecord
 
+	// applyMu is held by apply, and by a checkpoint while it pins a copy,
+	// so the copy matches the revision, sequence and Raft index read with
+	// it.
+	applyMu sync.Mutex
+	// checkpointed is the sequence of the last checkpoint this node wrote
+	// or found already there. Checkpoint loop only.
+	checkpointed int64
+
 	leaderMu   sync.Mutex
 	leaderAddr string // where n.leaderCli points; guarded by leaderMu
 
@@ -168,6 +176,9 @@ func (n *Node) startRaft(store object.Store) error {
 		Bootstrap:    bootstrap,
 		Addrs:        addrs,
 		Dir:          dir,
+		Applied:      applied,
+		Restore:      n.raftRestore,
+		SnapshotData: n.raftSnapshotData,
 		Apply:        n.raftApply,
 		OnLeader:     n.raftLeaderChanged,
 		OnMembership: n.raftMembershipChanged,
@@ -192,9 +203,11 @@ func (n *Node) startRaft(store object.Store) error {
 			n.stop(fmt.Errorf("t4: raft: %w", err))
 		}
 	}()
-	n.bgWg.Add(2)
+	n.bgWg.Add(4)
 	go func() { defer n.bgWg.Done(); n.raftJoinLoop(n.bgCtx) }()
 	go func() { defer n.bgWg.Done(); n.raftMembershipLoop(n.bgCtx) }()
+	go func() { defer n.bgWg.Done(); n.raftUploadLoop(n.bgCtx) }()
+	go func() { defer n.bgWg.Done(); n.raftCheckpointLoop(n.bgCtx) }()
 	n.log.Infof("t4: Raft mode: node %s (%x), applied through %d", n.cfg.NodeID, r.id, applied)
 	return nil
 }
@@ -330,6 +343,8 @@ func (n *Node) raftCommitLoop(ctx context.Context) {
 func (n *Node) raftApply(ents []*pb.Entry) error {
 	r := n.raft
 	<-r.started
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
 	for _, re := range ents {
 		if re.GetIndex() <= r.applied {
 			continue // applied before a restart

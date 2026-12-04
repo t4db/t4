@@ -504,6 +504,12 @@ func (s *Store) ApplyRaft(entries []wal.Entry, raftIndex uint64) error {
 	return s.apply(entries, raftIndex)
 }
 
+// SetRaftApplied records index as the last Raft entry applied, for state
+// brought there other than by ApplyRaft: a restored snapshot.
+func (s *Store) SetRaftApplied(index uint64) error {
+	return s.db.Set(metaRaftAppliedKey, encodeRev(int64(index)), pebble.Sync)
+}
+
 // RaftApplied returns the index ApplyRaft last recorded, or 0.
 func (s *Store) RaftApplied() (uint64, error) {
 	v, closer, err := s.db.Get(metaRaftAppliedKey)

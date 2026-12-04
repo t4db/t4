@@ -624,8 +624,9 @@ func Open(cfg Config) (*Node, error) {
 	}
 	var raftStore object.Store
 	if cfg.Consensus == ConsensusRaft {
-		// shortcut: in Raft mode object storage only holds the cluster
-		// record until design phase 6 puts the WAL and checkpoints there.
+		// Startup restores and replays nothing from object storage in Raft
+		// mode: the Raft log and Pebble hold this node's state, and a node
+		// behind restores a checkpoint when the leader says so.
 		raftStore, cfg.ObjectStore = cfg.ObjectStore, nil
 	}
 
@@ -1063,6 +1064,8 @@ func Open(cfg Config) (*Node, error) {
 
 	// ── Determine role ───────────────────────────────────────────────────────
 	if cfg.Consensus == ConsensusRaft {
+		n.cfg.ObjectStore = raftStore
+		n.cp.SetSequenceOrder()
 		if err := n.startRaft(raftStore); err != nil {
 			bgCancel()
 			_ = w.Close()

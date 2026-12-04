@@ -34,6 +34,7 @@ type member struct {
 	mu      sync.Mutex
 	data    []string // non-empty entries applied, in order
 	applied uint64
+	restore func([]byte, uint64) error
 }
 
 func (m *member) StepRaft(ctx context.Context, data []byte) error {
@@ -126,9 +127,17 @@ func (c *cluster) start(m *member) {
 			bootstrap = c.founders
 		}
 	}
+	applied, _ := m.state()
 	n, err := Start(Config{
-		ID: m.id, Bootstrap: bootstrap, Addrs: addrs, Dir: m.dir,
+		ID: m.id, Bootstrap: bootstrap, Addrs: addrs, Dir: m.dir, Applied: applied,
 		Tick: 10 * time.Millisecond, Apply: m.apply, Logger: quiet,
+		Restore: func(data []byte, index uint64) error {
+			if m.restore == nil {
+				return errors.New("no restore")
+			}
+			return m.restore(data, index)
+		},
+		SnapshotData: func() []byte { return []byte("checkpoint") },
 	})
 	if err != nil {
 		c.t.Fatal(err)
@@ -443,4 +452,79 @@ func (c *cluster) waitAppliedPrefix(m *member, v string) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// TestSnapshotCatchUp: a node behind a compacted log restores from the
+// snapshot's data, then applies the rest; the membership comes with it.
+func TestSnapshotCatchUp(t *testing.T) {
+	c := newCluster(t, 3, 3)
+	lead := c.leader()
+	c.propose(lead, "a", "b")
+	c.waitApplied([]string{"a", "b"}, c.members...)
+	behind := c.members[(slices.Index(c.members, lead)+1)%3]
+	c.stop(behind)
+	c.propose(lead, "c", "d")
+	for _, m := range c.members {
+		if m == behind {
+			continue
+		}
+		c.waitAppliedPrefix(m, "d")
+		idx, _ := m.state()
+		if ok, err := m.node.Load().Compact(idx, []byte("checkpoint")); err != nil || !ok {
+			t.Fatalf("compact %x at %d: %v %v", m.id, idx, ok, err)
+		}
+	}
+	// The restore takes the state from a node that has it.
+	behind.restore = func(data []byte, index uint64) error {
+		if string(data) != "checkpoint" {
+			return fmt.Errorf("snapshot data %q", data)
+		}
+		idx, vals := lead.state()
+		if idx < index {
+			return fmt.Errorf("source at %d, snapshot at %d", idx, index)
+		}
+		behind.mu.Lock()
+		behind.applied, behind.data = idx, vals
+		behind.mu.Unlock()
+		return nil
+	}
+	c.serve(behind)
+	c.start(behind)
+	c.propose(c.leader(), "e")
+	c.waitApplied([]string{"a", "b", "c", "d", "e"}, c.members...)
+	if got := behind.node.Load().Membership().Voters; len(got) != 3 || slices.ContainsFunc(got, func(m Member) bool { return m.Addr == "" }) {
+		t.Fatalf("membership after a snapshot: %+v", got)
+	}
+}
+
+// TestSnapshotForNewMember: a member added after the log was compacted
+// gets a snapshot that has it in the membership, which the one Compact
+// kept does not.
+func TestSnapshotForNewMember(t *testing.T) {
+	c := newCluster(t, 4, 3)
+	founders, joiner := c.members[:3], c.members[3]
+	lead := c.leader()
+	c.propose(lead, "a", "b")
+	c.waitApplied([]string{"a", "b"}, founders...)
+	for _, m := range founders {
+		idx, _ := m.state()
+		if ok, err := m.node.Load().Compact(idx, []byte("checkpoint")); err != nil || !ok {
+			t.Fatalf("compact %x at %d: %v %v", m.id, idx, ok, err)
+		}
+	}
+	joiner.restore = func(data []byte, index uint64) error {
+		_, vals := lead.state()
+		idx := lead.node.Load().Applied() // counts the membership changes too
+		if string(data) != "checkpoint" || idx < index {
+			return fmt.Errorf("snapshot %q at %d, source at %d", data, index, idx)
+		}
+		joiner.mu.Lock()
+		joiner.applied, joiner.data = idx, vals
+		joiner.mu.Unlock()
+		return nil
+	}
+	j := Member{ID: joiner.id, Name: "n3", Addr: joiner.addr}
+	c.change(&pb.ConfChange{Type: pb.ConfChangeType_ConfChangeAddLearnerNode.Enum(), NodeId: &j.ID, Context: j.Context()}, []int{0, 1, 2}, []int{3})
+	c.propose(c.leader(), "c")
+	c.waitApplied([]string{"a", "b", "c"}, c.members...)
 }
