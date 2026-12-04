@@ -421,7 +421,7 @@ Generated from the CLI flag definitions in Go. Run `go run ./hack/docgen` after 
 | `t4 convert-to-raft` | `--s3-region` | — | `T4_S3_REGION` | No | AWS region |
 | `t4 convert-to-raft` | `--s3-secret-access-key` | — | `T4_S3_SECRET_ACCESS_KEY` | No | AWS secret access key |
 | `t4 convert-to-raft` | `--s3-session-token` | — | `T4_S3_SESSION_TOKEN` | No | session token for temporary STS credentials; honored with --s3-access-key-id/--s3-secret-access-key |
-| `t4 convert-to-raft` | `--tmp-dir` | `/var/folders/v5/49f_63353430_qz4sm_1dbym0000gn/T/` | — | No | directory for rebuilding the database; needs room for a copy of it |
+| `t4 convert-to-raft` | `--tmp-dir` | — | — | No | directory for rebuilding the database, which needs room for a copy of it; empty means the system temporary directory |
 | `t4 gc` | `--gcs-bucket` | — | `T4_GCS_BUCKET` | No | Google Cloud Storage bucket, reached over the GCS API; mutually exclusive with --s3-bucket |
 | `t4 gc` | `--gcs-credentials-file` | — | `T4_GCS_CREDENTIALS_FILE` | No | service account key file; without it credentials come from Application Default Credentials, which is what workload identity on GKE provides |
 | `t4 gc` | `--gcs-endpoint` | — | `T4_GCS_ENDPOINT` | No | custom GCS endpoint URL, for an emulator; requests are unauthenticated unless --gcs-credentials-file is also set |

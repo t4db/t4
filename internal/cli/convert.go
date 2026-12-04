@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -46,6 +45,6 @@ the last run left.`,
 	}
 	s3 = addObjectStoreFlags(cmd, true)
 	enc = addObjectStoreEncryptionFlags(cmd)
-	cmd.Flags().StringVar(&tmpDir, "tmp-dir", os.TempDir(), "directory for rebuilding the database; needs room for a copy of it")
+	cmd.Flags().StringVar(&tmpDir, "tmp-dir", "", "directory for rebuilding the database, which needs room for a copy of it; empty means the system temporary directory")
 	return cmd
 }

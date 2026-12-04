@@ -23,7 +23,8 @@ import (
 // cleanly: then it has uploaded its whole WAL and released the lock, which
 // records how far it committed. ConvertToRaft refuses a lock still held and
 // a WAL that falls short of the lock's record. tmpDir holds the database
-// while it is rebuilt; it returns the revision and sequence converted.
+// while it is rebuilt, the system temporary directory if empty; it returns
+// the revision and sequence converted.
 //
 // Run again after a failure, it finishes what the last run left.
 func ConvertToRaft(ctx context.Context, store object.Store, tmpDir string, log Logger) (rev, seq int64, err error) {
