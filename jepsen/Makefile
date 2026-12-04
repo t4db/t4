@@ -13,6 +13,8 @@ NEMESIS    := kill
 # Object store under test: s3 (RustFS) or gcs (fake-gcs-server). Only the
 # leader lock differs between them; see the store descriptor in db.clj.
 STORE      := s3
+# How the cluster elects its leader and commits: lock or raft.
+CONSENSUS  := lock
 
 # ── keys ─────────────────────────────────────────────────────────────────────
 # Generate an ed25519 key pair for Jepsen SSH access.
@@ -37,7 +39,7 @@ up: build
 
 # ── run a test ────────────────────────────────────────────────────────────────
 run: up
-	docker compose run --rm -e T4_JEPSEN_STORE=$(STORE) control \
+	docker compose run --rm -e T4_JEPSEN_STORE=$(STORE) -e T4_JEPSEN_CONSENSUS=$(CONSENSUS) control \
 	  lein run -- test \
 	    --nodes  $(NODES) \
 	    --username root \

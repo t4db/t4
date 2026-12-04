@@ -18,10 +18,15 @@ on:
         type: string
         required: false
         default: 's3'
+      consensus:
+        description: 'How the cluster elects its leader and commits: lock or raft.'
+        type: string
+        required: false
+        default: 'lock'
 
 jobs:
   jepsen:
-    name: "Jepsen (${{ inputs.store }}: ${{ matrix.workload }} / ${{ matrix.nemesis }})"
+    name: "Jepsen (${{ inputs.store }}${{ inputs.consensus == 'raft' && ', raft' || '' }}: ${{ matrix.workload }} / ${{ matrix.nemesis }})"
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -66,7 +71,8 @@ jobs:
         run: |
           mkdir -p "$JEPSEN_M2"
           docker compose -f jepsen/docker-compose.yml run --rm \
-            -e T4_JEPSEN_STORE=${{ inputs.store }} control \
+            -e T4_JEPSEN_STORE=${{ inputs.store }} \
+            -e T4_JEPSEN_CONSENSUS=${{ inputs.consensus }} control \
             lein run -- test \
               --nodes        n1,n2,n3,n4,n5 \
               --username     root \
@@ -80,7 +86,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: jepsen-store-${{ inputs.store }}-${{ matrix.workload }}-${{ matrix.nemesis }}-${{ github.sha }}
+          name: jepsen-store-${{ inputs.store }}-${{ inputs.consensus }}-${{ matrix.workload }}-${{ matrix.nemesis }}-${{ github.sha }}
           path: jepsen/store/
           retention-days: 30
 

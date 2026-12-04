@@ -37,6 +37,35 @@ jobs:
       store: gcs
       nemeses: '["partition-halves", "kill", "partition-s3"]'
 
+  # Raft mode (docs/design/raft-mode.md) is not released yet: its runs are
+  # nightly and manual only, so they do not gate a release.
+  jepsen-raft:
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    uses: ./.github/workflows/jepsen-workflow.yml
+    with:
+      consensus: raft
+      nemeses: '["partition-halves", "kill", "partition-s3", "pause-leader"]'
+
+  etcddiff-raft:
+    name: Test differential against etcd (raft)
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tests/etcddiff/go.mod
+          cache: true
+          cache-dependency-path: tests/etcddiff/go.sum
+
+      - name: Test differential against etcd
+        run: make test-etcd-diff
+        env:
+          T4_ETCDDIFF_CONSENSUS: raft
+
   stress:
     name: Stress (30m)
     runs-on: ubuntu-latest
@@ -60,9 +89,14 @@ jobs:
           TEST_DURATION: 30m
 
   robustness:
-    name: etcd robustness tests (3 nodes)
+    name: etcd robustness tests (3 nodes, ${{ matrix.consensus }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Raft mode only nightly and manually, as jepsen-raft.
+        consensus: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["lock", "raft"]' || '["lock"]') }}
 
     steps:
       - uses: actions/checkout@v7
@@ -95,12 +129,13 @@ jobs:
         run: make test-robustness
         env:
           T4_ROBUSTNESS_S3: "1"
+          T4_ROBUSTNESS_CONSENSUS: ${{ matrix.consensus }}
 
       - name: Upload failure reports
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: robustness-reports-${{ github.sha }}
+          name: robustness-reports-${{ matrix.consensus }}-${{ github.sha }}
           path: .tmp/robustness/results/
           retention-days: 30
           if-no-files-found: ignore

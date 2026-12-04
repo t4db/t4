@@ -33,6 +33,7 @@ T4_ROBUSTNESS_S3=1 make test-robustness
 
 `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY` and `S3_SECRET_KEY`
 override the defaults, which match the command above.
+`T4_ROBUSTNESS_CONSENSUS=raft` runs the cluster in Raft mode.
 `T4_ROBUSTNESS_SCENARIO` and `T4_ROBUSTNESS_FAILPOINT` narrow a run to one
 traffic scenario or failpoint, and `T4_ROBUSTNESS_SKIP` leaves out a
 comma-separated list of `Scenario/Failpoint` pairs. A failed run keeps its report, with client

@@ -580,6 +580,7 @@ The dashboard contains eight sections:
 | `t4_failover_duration_seconds`   | histogram |               | Time from a follower last hearing the old leader to taking over                                       |
 | `t4_follower_resyncs_total`      | counter   | `reason`      | Full resync events triggered on followers (`behind_leader_start` / `ring_buffer_miss` / `stream_gap`) |
 | `t4_follower_lag_revisions`      | gauge     | `follower_id` | Revisions the follower is behind the leader (0 = fully caught up); absent when no followers connected |
+| `t4_raft_members`                | gauge     | `role`        | Raft mode: the cluster's voters and learners, as this node has applied them |
 | `t4_auth_attempts_total`         | counter   | `result`      | Authentication attempts (`success` / `fail` / `locked`)                                               |
 | `t4_watch_active`                | gauge     | —             | Currently active watch subscriptions                                                                  |
 | `t4_watch_active_prefixes`       | gauge     | —             | Distinct prefixes with active watch subscriptions                                                     |

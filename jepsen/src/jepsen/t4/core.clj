@@ -262,7 +262,8 @@
     (merge
       tests/noop-test
       {:name      (str "t4 " (name workload-name)
-                       " / " (name nemesis-name))
+                       " / " (name nemesis-name)
+                       (when (= "raft" db/consensus) " / raft"))
        :os        debian/os
        :db        (db/db)
        :client    (:client workload)

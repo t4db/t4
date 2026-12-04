@@ -55,6 +55,11 @@
                (str "T4_JEPSEN_STORE must be \"s3\" or \"gcs\", got "
                     (pr-str choice)))))))
 
+(def consensus
+  "How the cluster elects its leader and commits: lock (the default) or raft,
+  from T4_JEPSEN_CONSENSUS."
+  (or (System/getenv "T4_JEPSEN_CONSENSUS") "lock"))
+
 ;; ── Helpers ───────────────────────────────────────────────────────────────────
 
 (defn node-id
@@ -88,6 +93,26 @@
             (throw (ex-info (str "t4 did not become ready in time on " node
                                  "\n--- t4 log ---\n" log-tail)
                             {:node node :url url}))))))))
+
+;; Only the leader is told it can promote a learner, so the run would
+;; otherwise start against a leader and learners and kill or cut off the only
+;; voter: a restart, not a failover.
+(defn await-voters!
+  "Raft mode: polls this node's t4_raft_members gauge until all n nodes vote,
+  up to 60 s."
+  [node n]
+  (let [url      (str "http://localhost:" metrics-port "/metrics")
+        want     (str "t4_raft_members{role=\"voter\"} " n)
+        deadline (+ (System/currentTimeMillis) 60000)]
+    (loop []
+      (let [ok? (try (some #(= want %)
+                           (str/split-lines (c/exec :curl :-sf url)))
+                     (catch Exception _ false))]
+        (cond
+          ok?                                        (info node "all" n "nodes vote")
+          (< (System/currentTimeMillis) deadline)    (do (Thread/sleep 500) (recur))
+          :else (throw (ex-info (str "not all " n " nodes vote on " node)
+                                {:node node})))))))
 
 ;; ── AWS credentials ───────────────────────────────────────────────────────────
 
@@ -131,6 +156,7 @@
       :--peer-listen         (str "0.0.0.0:" peer-port)
       :--advertise-peer      (str (name node) ":" peer-port)
       :--log-level           "warn"
+      :--consensus           consensus
       ;; Which object store, and how to reach it. See the store descriptor.
       (:flags store))))
 
@@ -212,7 +238,9 @@
       (info node "starting t4")
       (install-aws-credentials!)
       (start! test node)
-      (await-ready! node))
+      (await-ready! node)
+      (when (= "raft" consensus)
+        (await-voters! node (count (:nodes test)))))
 
     (teardown! [_ test node]
       (info node "tearing down t4")

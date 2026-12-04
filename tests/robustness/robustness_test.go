@@ -106,6 +106,9 @@ func TestRobustness(t *testing.T) {
 			t.Fatal(err)
 		}
 		sizes = append(sizes, 3)
+		if s3.raft {
+			sizes = []int{3} // a single node has no consensus to test
+		}
 	} else {
 		t.Log("T4_ROBUSTNESS_S3 is unset: running single-node scenarios only")
 	}
