@@ -264,6 +264,14 @@ func (n *Node) raftCheckpoint(ctx context.Context) {
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 	cpDir := filepath.Join(tmpDir, "cp")
 
+	// Most of the memtable is flushed before apply is held, so commits wait
+	// only for what arrives meanwhile. readMu keeps a restore from closing
+	// the store under the flush.
+	n.readMu.RLock()
+	if db := n.db.Load(); db.LastSequence() != r.checkpointed {
+		_ = db.Flush() // the flush below reports errors
+	}
+	n.readMu.RUnlock()
 	// Apply waits while the copy is pinned, so the revision, sequence and
 	// Raft index describe it exactly.
 	r.applyMu.Lock()

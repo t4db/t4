@@ -418,7 +418,7 @@ func TestReadIndex(t *testing.T) {
 		// Wait for the leader to apply it: then it is committed.
 		c.waitAppliedPrefix(lead, v)
 		for _, m := range c.members {
-			if err := m.node.Load().ReadIndex(context.Background()); err != nil {
+			if err := readIndexRetrying(m.node.Load()); err != nil {
 				t.Fatalf("read index on %x: %v", m.id, err)
 			}
 			if _, got := m.state(); !slices.Contains(got, v) {
@@ -433,7 +433,7 @@ func TestReadIndex(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := c.members[1].node.Load().ReadIndex(context.Background()); err != nil {
+			if err := readIndexRetrying(c.members[1].node.Load()); err != nil {
 				t.Errorf("concurrent read index: %v", err)
 			}
 		}()
@@ -444,6 +444,17 @@ func TestReadIndex(t *testing.T) {
 	c.stop(c.members[2])
 	if err := c.members[0].node.Load().ReadIndex(context.Background()); !errors.Is(err, ErrReadTimeout) {
 		t.Fatalf("read index without a majority: %v", err)
+	}
+}
+
+// readIndexRetrying retries a read index no leader confirmed: with a 100 ms
+// election timeout a loaded test machine changes leaders now and then.
+func readIndexRetrying(n *Node) error {
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		err := n.ReadIndex(context.Background())
+		if !errors.Is(err, ErrReadTimeout) || time.Now().After(deadline) {
+			return err
+		}
 	}
 }
 
