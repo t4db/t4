@@ -4,14 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/t4db/t4/internal/checkpoint"
 	"github.com/t4db/t4/internal/election"
 	"github.com/t4db/t4/internal/raftnode"
+	istore "github.com/t4db/t4/internal/store"
 	"github.com/t4db/t4/internal/wal"
 	"github.com/t4db/t4/pkg/object"
 )
@@ -19,16 +23,22 @@ import (
 // raftCluster is an in-process Raft mode cluster on a shared object store.
 type raftCluster struct {
 	t     *testing.T
-	store *object.Mem
+	store *downStore // shared; down for every node at once
+	// tune, if set, adjusts each node's Config.
+	tune  func(*Config)
 	addrs map[string]string // NodeID → peer address
 	dirs  map[string]string
 	nodes map[string]*Node
 }
 
 // newRaftCluster opens size nodes at once; one founds the cluster and the
-// others join it. It waits until all are voters.
-func newRaftCluster(t *testing.T, size int) *raftCluster {
+// others join it. It waits until all are voters. tune, if given, adjusts
+// every node's Config.
+func newRaftCluster(t *testing.T, size int, tune ...func(*Config)) *raftCluster {
 	c := newEmptyRaftCluster(t)
+	if len(tune) > 0 {
+		c.tune = tune[0]
+	}
 	for i := range size {
 		c.add(fmt.Sprintf("n%d", i))
 	}
@@ -42,7 +52,7 @@ func newEmptyRaftCluster(t *testing.T) *raftCluster {
 		*v = d
 		t.Cleanup(func() { *v = old })
 	}
-	c := &raftCluster{t: t, store: object.NewMem(), addrs: map[string]string{}, dirs: map[string]string{}, nodes: map[string]*Node{}}
+	c := &raftCluster{t: t, store: &downStore{Mem: object.NewMem()}, addrs: map[string]string{}, dirs: map[string]string{}, nodes: map[string]*Node{}}
 	// Cleanups run last first: the nodes close before their directories,
 	// which Windows cannot remove while files in them are open.
 	_ = t.TempDir()
@@ -64,14 +74,18 @@ func (c *raftCluster) add(id string) {
 
 func (c *raftCluster) open(id string) {
 	c.t.Helper()
-	n, err := Open(Config{
+	cfg := Config{
 		Consensus:      ConsensusRaft,
 		ObjectStore:    c.store,
 		NodeID:         id,
 		PeerListenAddr: c.addrs[id],
 		DataDir:        c.dirs[id],
 		Logger:         NoopLogger,
-	})
+	}
+	if c.tune != nil {
+		c.tune(&cfg)
+	}
+	n, err := Open(cfg)
 	if err != nil {
 		c.t.Fatalf("open %s: %v", id, err)
 	}
@@ -521,7 +535,7 @@ func TestRaftModeWipedMemberRejoins(t *testing.T) {
 // other one writes.
 func TestConsensusModesKeepToTheirStores(t *testing.T) {
 	c := newRaftCluster(t, 1)
-	_, err := Open(Config{ObjectStore: c.store, DataDir: t.TempDir(), Logger: NoopLogger})
+	_, err := Open(Config{ObjectStore: c.store.Mem, DataDir: t.TempDir(), Logger: NoopLogger})
 	if err == nil || !strings.Contains(err.Error(), "Raft mode cluster") {
 		t.Fatalf("lock mode opened a Raft mode store: %v", err)
 	}
@@ -671,4 +685,196 @@ func TestRaftModeLeaseRenewals(t *testing.T) {
 			t.Fatalf("lease %d renewed at %v after a leader change, want after the old leader closed (%v) plus an election timeout", i, a, closed)
 		}
 	}
+}
+
+// fastObjectStore makes uploads and checkpoints frequent.
+func fastObjectStore(cfg *Config) {
+	cfg.SegmentMaxAge = 50 * time.Millisecond
+	cfg.CheckpointInterval = 200 * time.Millisecond
+}
+
+// waitCovered waits until object storage holds every entry through what
+// node id applied.
+func (c *raftCluster) waitCovered(id string) int64 {
+	c.t.Helper()
+	n := c.nodes[id]
+	want := n.db.Load().LastSequence()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		got, err := n.raftCovered(context.Background())
+		if err == nil && got >= want {
+			return got
+		}
+		if time.Now().After(deadline) {
+			c.t.Fatalf("object storage covers %d (%v), want %d", got, err, want)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// restoreFromObjectStore rebuilds the cluster's state from object storage
+// alone: the manifest's checkpoint and the WAL after it, reaching at least
+// seq. The cluster keeps checkpointing, and GC after a newer checkpoint may
+// delete segments an attempt still needs: it starts over.
+func (c *raftCluster) restoreFromObjectStore(seq int64) *istore.Store {
+	c.t.Helper()
+	ctx := context.Background()
+	cp := checkpoint.New(nil)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		m, err := cp.ReadManifest(ctx, c.store)
+		if err != nil {
+			c.t.Fatal(err)
+		}
+		dir := filepath.Join(c.t.TempDir(), "db")
+		var from int64
+		if m != nil {
+			if _, _, err := cp.Restore(ctx, c.store, m.CheckpointKey, dir); err != nil {
+				c.t.Fatal(err)
+			}
+			from = m.LastSequence
+		}
+		db, err := istore.Open(dir, NoopLogger)
+		if err != nil {
+			c.t.Fatal(err)
+		}
+		got, err := replayRaftWAL(ctx, c.store, db, from, math.MaxInt64)
+		if err == nil && got >= seq {
+			c.t.Cleanup(func() { _ = db.Close() })
+			return db
+		}
+		_ = db.Close()
+		if time.Now().After(deadline) {
+			c.t.Fatalf("object storage rebuilds through seq %d (%v), want %d", got, err, seq)
+		}
+	}
+}
+
+func sameState(t *testing.T, got *istore.Store, want *Node) {
+	t.Helper()
+	if got.CurrentRevision() != want.CurrentRevision() || got.LastSequence() != want.db.Load().LastSequence() {
+		t.Fatalf("restored at rev %d seq %d, cluster at rev %d seq %d", got.CurrentRevision(), got.LastSequence(), want.CurrentRevision(), want.db.Load().LastSequence())
+	}
+	kvs, err := want.List("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range kvs {
+		r, err := got.Get(kv.Key)
+		if err != nil || r == nil || string(r.Value) != string(kv.Value) || r.Revision != kv.Revision {
+			t.Fatalf("restored %s = %+v (%v), cluster has %q at %d", kv.Key, r, err, kv.Value, kv.Revision)
+		}
+	}
+}
+
+// TestRaftModeObjectStoreHoldsTheCluster: the leader's checkpoints and WAL
+// segments rebuild the cluster's state, and GC keeps only what the latest
+// checkpoint needs.
+func TestRaftModeObjectStoreHoldsTheCluster(t *testing.T) {
+	c := newRaftCluster(t, 3, fastObjectStore)
+	lead := c.leader()
+	for i := range 200 {
+		c.put(lead, fmt.Sprintf("k%03d", i%50), fmt.Sprint(i))
+		if i%40 == 0 {
+			time.Sleep(250 * time.Millisecond) // let checkpoints and GC run
+		}
+	}
+	sameState(t, c.restoreFromObjectStore(c.waitCovered(lead)), c.nodes[lead])
+
+	ctx := context.Background()
+	m, err := checkpoint.New(nil).ReadManifest(ctx, c.store)
+	if err != nil || m == nil || m.RaftIndex == 0 {
+		t.Fatalf("manifest %+v %v", m, err)
+	}
+	segs, _, _ := raftWALSegments(ctx, c.store)
+	for _, s := range segs {
+		if s[1] <= m.LastSequence-int64(1000) {
+			t.Fatalf("segment %v far below the manifest at %d survived GC", s, m.LastSequence)
+		}
+	}
+	// Every node compacted its log to the checkpoint.
+	deadline := time.Now().Add(10 * time.Second)
+	for id, n := range c.nodes {
+		for {
+			if idx, _, _ := n.raft.node.Snapshot(); idx > 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s never compacted its Raft log", id)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+}
+
+// TestRaftModeSurvivesObjectStoreOutage: with object storage down, writes
+// and linearizable reads go on; once it is back, uploads catch up.
+func TestRaftModeSurvivesObjectStoreOutage(t *testing.T) {
+	c := newRaftCluster(t, 3, fastObjectStore)
+	lead := c.leader()
+	c.put(lead, "before", "1")
+	c.store.down.Store(true)
+	deadline := time.Now().Add(3 * time.Second)
+	for i := 0; time.Now().Before(deadline); i++ {
+		for id := range c.nodes {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, err := c.nodes[id].Put(ctx, fmt.Sprintf("during-%s-%d", id, i), []byte("x"), 0)
+			if err == nil {
+				_, err = c.nodes[id].LinearizableGet(ctx, "before")
+			}
+			cancel()
+			if err != nil {
+				t.Fatalf("with object storage down, %s: %v", id, err)
+			}
+		}
+	}
+	c.store.down.Store(false)
+	sameState(t, c.restoreFromObjectStore(c.waitCovered(lead)), c.nodes[lead])
+}
+
+// TestRaftModeLaggingNodeRestoresCheckpoint: a node behind the compacted
+// Raft log, or back without its data, catches up from a checkpoint.
+func TestRaftModeLaggingNodeRestoresCheckpoint(t *testing.T) {
+	c := newRaftCluster(t, 3, fastObjectStore)
+	lead := c.leader()
+	var behind, wiped string
+	for id := range c.nodes {
+		switch {
+		case id == lead:
+		case behind == "":
+			behind = id
+		default:
+			wiped = id
+		}
+	}
+	c.put(lead, "a", "1")
+	c.close(behind)
+	want := map[string]string{"a": "1"}
+	var rev int64
+	for i := range 100 {
+		k := fmt.Sprint("k", i)
+		rev = c.put(lead, k, k)
+		want[k] = k
+	}
+	// Wait until the leader compacted past what the closed node holds.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if idx, _, _ := c.nodes[lead].raft.node.Snapshot(); idx > c.nodes[lead].raft.node.Applied()-5 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the leader never compacted its log")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	c.open(behind)
+	c.converge(rev, want)
+
+	c.close(wiped)
+	c.dirs[wiped] = t.TempDir()
+	c.open(wiped)
+	c.waitVoters(3)
+	rev = c.put(lead, "z", "z")
+	want["z"] = "z"
+	c.converge(rev, want)
 }
