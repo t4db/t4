@@ -53,6 +53,9 @@ func newEmptyRaftCluster(t *testing.T) *raftCluster {
 		t.Cleanup(func() { *v = old })
 	}
 	c := &raftCluster{t: t, store: &downStore{Mem: object.NewMem()}, addrs: map[string]string{}, dirs: map[string]string{}, nodes: map[string]*Node{}}
+	// Cleanups run last first: the nodes close before their directories,
+	// which Windows cannot remove while files in them are open.
+	_ = t.TempDir()
 	t.Cleanup(func() {
 		for id := range c.nodes {
 			c.close(id)

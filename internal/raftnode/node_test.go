@@ -404,6 +404,14 @@ func TestMembershipGrowsFromOneNode(t *testing.T) {
 func TestReadIndex(t *testing.T) {
 	c := newCluster(t, 3, 3)
 	lead := c.leader()
+	// A follower that knows no leader yet drops a read index request.
+	for _, m := range c.members {
+		for deadline := time.Now().Add(10 * time.Second); m.node.Load().Leader() != lead.id; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%x never learned the leader", m.id)
+			}
+		}
+	}
 	for i := range 20 {
 		v := fmt.Sprintf("v%d", i)
 		c.propose(lead, v)
