@@ -707,24 +707,36 @@ func (n *Node) commitLoop(ctx context.Context) {
 			n.objectStoreComplete.Store(false)
 		}
 
-		// Append locally before exposing IDs or payloads to followers. This
-		// sacrifices a small amount of fsync/network overlap, but ensures failed
-		// attempts never enter the peer replay buffer under reusable IDs.
+		// Append locally while followers write the batch too: a commit then
+		// waits for the slower of the two fsyncs, not for both in turn. The
+		// batch is acknowledged and exposed only once the append has
+		// succeeded as well, and a failed append ends this leader like any
+		// commit failure below, so its sequences are never reused in this
+		// term. Followers that wrote it hold a tail no leader declared
+		// committed; the divergence check repairs it if the next leader
+		// lacks it.
 		walStart := time.Now()
-		// Every write in the batch holds its revision since it was queued, so
-		// it is written even if its callers have given up: dropping it would
-		// leave its revision unused, a gap no etcd history has. As with an
-		// etcd proposal, a caller that gave up learns nothing of its outcome.
-		err := n.wal.AppendBatch(ctx, entries)
-		walEnd := time.Now()
-		if err == nil && degraded {
-			// A synchronous upload uploads every earlier segment still pending
-			// before this one, so object storage now holds every write this
-			// leader acknowledged, and this batch.
-			n.objectStoreComplete.Store(true)
-		}
+		appended := make(chan error, 1)
+		var walEnd time.Time
+		go func() {
+			if f := testhook.LeaderAppendBatch.Load(); f != nil {
+				if err := (*f)(entries); err != nil {
+					walEnd = time.Now()
+					appended <- err
+					return
+				}
+			}
+			// Every write in the batch holds its revision since it was queued, so
+			// it is written even if its callers have given up: dropping it would
+			// leave its revision unused, a gap no etcd history has. As with an
+			// etcd proposal, a caller that gave up learns nothing of its outcome.
+			err := n.wal.AppendBatch(ctx, entries)
+			walEnd = time.Now()
+			appended <- err
+		}()
+		var err error
 		var quorumStart, quorumEnd time.Time
-		if err == nil && n.peerSrv != nil {
+		if n.peerSrv != nil {
 			for _, req := range batch {
 				n.peerSrv.Broadcast(&req.entry)
 			}
@@ -748,6 +760,16 @@ func (n *Node) commitLoop(ctx context.Context) {
 				n.peerSrv.WaitForAll(ctx, maxRev, fenceAckWait)
 			}
 			quorumEnd = time.Now()
+		}
+		// The leader's own append decides first: an acknowledgement without
+		// it would rest on followers alone.
+		if appendErr := <-appended; appendErr != nil {
+			err = appendErr
+		} else if degraded {
+			// A synchronous upload uploads every earlier segment still pending
+			// before this one, so object storage now holds every write this
+			// leader acknowledged, and this batch.
+			n.objectStoreComplete.Store(true)
 		}
 
 		// A node that may lack this batch must be fenced out of elections
