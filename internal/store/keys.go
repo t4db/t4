@@ -153,13 +153,29 @@ func decodeRev(b []byte) int64 {
 // writes anyway keeps the flag free on the write path.
 const leaseIdxMaintained = byte(1)
 
-// encodeCurrentRev encodes metaCurrentRevKey's value: rev(8) + leaseIdxMaintained.
-func encodeCurrentRev(rev int64) []byte {
-	b := make([]byte, 9)
+// etcdClockFlag follows leaseIdxMaintained in metaCurrentRevKey's value when
+// this store's clock reserves revision 1 for the store before any write, as
+// etcd's does (#483), so its first write took revision 2. A store written
+// before that took revision 1 for its first write and carries no flag; the
+// etcd API adds 1 to its revisions, keeping the wire revisions it served
+// before the upgrade (see Store.RevisionBase). Older binaries read the
+// revision and the lease flag and ignore the rest.
+const etcdClockFlag = byte(1)
+
+// encodeCurrentRev encodes metaCurrentRevKey's value:
+// rev(8) + leaseIdxMaintained, then etcdClockFlag on an etcd-clock store.
+func encodeCurrentRev(rev int64, etcdClock bool) []byte {
+	b := make([]byte, 9, 10)
 	binary.BigEndian.PutUint64(b, uint64(rev))
 	b[8] = leaseIdxMaintained
+	if etcdClock {
+		b = append(b, etcdClockFlag)
+	}
 	return b
 }
+
+// hasEtcdClock reports whether metaCurrentRevKey's value v carries the flag.
+func hasEtcdClock(v []byte) bool { return len(v) > 9 && v[9] == etcdClockFlag }
 
 // Index values. The first 8 bytes are always the key's modRevision, which is
 // all a legacy (v1) value holds and all older binaries read, so v2 values

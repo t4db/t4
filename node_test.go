@@ -40,12 +40,18 @@ func ctx(t *testing.T) context.Context {
 func TestNodePutGet(t *testing.T) {
 	n := openNode(t)
 
+	if rev := n.CurrentRevision(); rev != 1 {
+		t.Errorf("CurrentRevision before any write: want 1 got %d", rev)
+	}
+
 	rev, err := n.Put(ctx(t), "foo", []byte("bar"), 0)
 	if err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	if rev != 1 {
-		t.Errorf("Put rev: want 1 got %d", rev)
+	// etcd's clock: revision 1 is the store before any write, so the first
+	// write lands at 2 (#483).
+	if rev != 2 {
+		t.Errorf("Put rev: want 2 got %d", rev)
 	}
 
 	kv, err := n.Get("foo")
@@ -58,11 +64,11 @@ func TestNodePutGet(t *testing.T) {
 	if string(kv.Value) != "bar" {
 		t.Errorf("Value: want bar got %q", kv.Value)
 	}
-	if kv.Revision != 1 {
-		t.Errorf("Revision: want 1 got %d", kv.Revision)
+	if kv.Revision != 2 {
+		t.Errorf("Revision: want 2 got %d", kv.Revision)
 	}
-	if kv.CreateRevision != 1 {
-		t.Errorf("CreateRevision: want 1 got %d", kv.CreateRevision)
+	if kv.CreateRevision != 2 {
+		t.Errorf("CreateRevision: want 2 got %d", kv.CreateRevision)
 	}
 }
 
@@ -87,14 +93,14 @@ func TestNodePutUpdatesRevision(t *testing.T) {
 	if kv.Revision != rev2 {
 		t.Errorf("Revision: want %d got %d", rev2, kv.Revision)
 	}
-	if kv.CreateRevision != 1 {
-		t.Errorf("CreateRevision should stay 1, got %d", kv.CreateRevision)
+	if kv.CreateRevision != 2 {
+		t.Errorf("CreateRevision should stay 2, got %d", kv.CreateRevision)
 	}
 	if kv.Version != 2 {
 		t.Errorf("Version: want 2 got %d", kv.Version)
 	}
-	if kv.PrevRevision != 1 {
-		t.Errorf("PrevRevision: want 1 got %d", kv.PrevRevision)
+	if kv.PrevRevision != 2 {
+		t.Errorf("PrevRevision: want 2 got %d", kv.PrevRevision)
 	}
 	if string(kv.Value) != "v2" {
 		t.Errorf("Value: want v2 got %q", kv.Value)
@@ -143,8 +149,8 @@ func TestNodeCreate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if rev != 1 {
-		t.Errorf("Create rev: want 1 got %d", rev)
+	if rev != 2 {
+		t.Errorf("Create rev: want 2 got %d", rev)
 	}
 }
 
@@ -170,17 +176,17 @@ func TestNodeCreateExisting(t *testing.T) {
 func TestNodeUpdateCAS(t *testing.T) {
 	n := openNode(t)
 	c := ctx(t)
-	n.Put(c, "k", []byte("v1"), 0) // rev=1
+	_, _ = n.Put(c, "k", []byte("v1"), 0) // rev=2
 
-	newRev, oldKV, updated, err := n.Update(c, "k", []byte("v2"), 1, 0)
+	newRev, oldKV, updated, err := n.Update(c, "k", []byte("v2"), 2, 0)
 	if err != nil {
 		t.Fatalf("Update: %v", err)
 	}
 	if !updated {
 		t.Error("expected updated=true")
 	}
-	if newRev != 2 {
-		t.Errorf("newRev: want 2 got %d", newRev)
+	if newRev != 3 {
+		t.Errorf("newRev: want 3 got %d", newRev)
 	}
 	if string(oldKV.Value) != "v1" {
 		t.Errorf("oldKV.Value: want v1 got %q", oldKV.Value)
@@ -195,7 +201,7 @@ func TestNodeUpdateCAS(t *testing.T) {
 func TestNodeUpdateRevisionMismatch(t *testing.T) {
 	n := openNode(t)
 	c := ctx(t)
-	n.Put(c, "k", []byte("v1"), 0) // rev=1
+	_, _ = n.Put(c, "k", []byte("v1"), 0) // rev=2
 
 	curRev, oldKV, updated, err := n.Update(c, "k", []byte("v2"), 999, 0)
 	if err != nil {
@@ -204,8 +210,8 @@ func TestNodeUpdateRevisionMismatch(t *testing.T) {
 	if updated {
 		t.Error("expected updated=false on revision mismatch")
 	}
-	if curRev != 1 {
-		t.Errorf("curRev: want 1 got %d", curRev)
+	if curRev != 2 {
+		t.Errorf("curRev: want 2 got %d", curRev)
 	}
 	if oldKV == nil || string(oldKV.Value) != "v1" {
 		t.Errorf("oldKV should be current value")
@@ -229,8 +235,8 @@ func TestNodeDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	if rev != 2 {
-		t.Errorf("Delete rev: want 2 got %d", rev)
+	if rev != 3 {
+		t.Errorf("Delete rev: want 3 got %d", rev)
 	}
 
 	kv, _ := n.Get("k")
@@ -253,7 +259,7 @@ func TestNodeDeleteMissing(t *testing.T) {
 func TestNodeDeleteIfRevision(t *testing.T) {
 	n := openNode(t)
 	c := ctx(t)
-	n.Put(c, "k", []byte("v"), 0) // rev=1
+	_, _ = n.Put(c, "k", []byte("v"), 0) // rev=2
 
 	// Wrong revision → should not delete.
 	_, _, deleted, err := n.DeleteIfRevision(c, "k", 99)
@@ -262,15 +268,15 @@ func TestNodeDeleteIfRevision(t *testing.T) {
 	}
 
 	// Correct revision → should delete.
-	newRev, oldKV, deleted, err := n.DeleteIfRevision(c, "k", 1)
+	newRev, oldKV, deleted, err := n.DeleteIfRevision(c, "k", 2)
 	if err != nil {
 		t.Fatalf("DeleteIfRevision: %v", err)
 	}
 	if !deleted {
 		t.Error("expected deleted=true")
 	}
-	if newRev != 2 {
-		t.Errorf("newRev: want 2 got %d", newRev)
+	if newRev != 3 {
+		t.Errorf("newRev: want 3 got %d", newRev)
 	}
 	if string(oldKV.Value) != "v" {
 		t.Errorf("oldKV.Value: want v got %q", oldKV.Value)
@@ -434,25 +440,25 @@ func TestNodeCompact(t *testing.T) {
 	n := openNode(t)
 	c := ctx(t)
 
-	n.Put(c, "k", []byte("v1"), 0) // rev 1
-	n.Put(c, "k", []byte("v2"), 0) // rev 2
-	n.Put(c, "k", []byte("v3"), 0) // rev 3
+	_, _ = n.Put(c, "k", []byte("v1"), 0) // rev 2
+	_, _ = n.Put(c, "k", []byte("v2"), 0) // rev 3
+	_, _ = n.Put(c, "k", []byte("v3"), 0) // rev 4
 
-	if err := n.Compact(c, 2); err != nil {
+	if err := n.Compact(c, 3); err != nil {
 		t.Fatalf("Compact: %v", err)
 	}
-	if n.CompactRevision() != 2 {
-		t.Errorf("CompactRevision: want 2 got %d", n.CompactRevision())
+	if n.CompactRevision() != 3 {
+		t.Errorf("CompactRevision: want 3 got %d", n.CompactRevision())
 	}
-	if n.CurrentRevision() != 3 {
-		t.Errorf("CurrentRevision after compact: want 3 got %d", n.CurrentRevision())
+	if n.CurrentRevision() != 4 {
+		t.Errorf("CurrentRevision after compact: want 4 got %d", n.CurrentRevision())
 	}
 	rev, err := n.Put(c, "k", []byte("v4"), 0)
 	if err != nil {
 		t.Fatalf("Put after compact: %v", err)
 	}
-	if rev != 4 {
-		t.Errorf("Put after compact revision: want 4 got %d", rev)
+	if rev != 5 {
+		t.Errorf("Put after compact revision: want 5 got %d", rev)
 	}
 
 	// Current value still accessible.
@@ -563,11 +569,11 @@ func TestNodeCompactDoesNotReuseWALSequenceAfterRestart(t *testing.T) {
 	if _, err := n.Put(c, "k", []byte("v1"), 0); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
-	if err := n.Compact(c, 1); err != nil {
+	if err := n.Compact(c, 2); err != nil {
 		t.Fatalf("Compact: %v", err)
 	}
-	if n.CurrentRevision() != 1 {
-		t.Fatalf("CurrentRevision after compact: want 1 got %d", n.CurrentRevision())
+	if n.CurrentRevision() != 2 {
+		t.Fatalf("CurrentRevision after compact: want 2 got %d", n.CurrentRevision())
 	}
 	if err := n.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -584,8 +590,8 @@ func TestNodeCompactDoesNotReuseWALSequenceAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Put after reopen: %v", err)
 	}
-	if rev != 2 {
-		t.Fatalf("Put after reopen revision: want 2 got %d", rev)
+	if rev != 3 {
+		t.Fatalf("Put after reopen revision: want 3 got %d", rev)
 	}
 }
 
@@ -619,7 +625,7 @@ func TestNodeFlushAfterCompactDoesNotReuseWALSequence(t *testing.T) {
 	if err := n.Flush(); err != nil {
 		t.Fatalf("Flush after first compact: %v", err)
 	}
-	if err := n.Compact(c, 1); err != nil {
+	if err := n.Compact(c, 2); err != nil {
 		t.Fatalf("second Compact: %v", err)
 	}
 	if err := n.Flush(); err != nil {
@@ -633,8 +639,8 @@ func TestNodeFlushAfterCompactDoesNotReuseWALSequence(t *testing.T) {
 	if maxSeq != baseSeq+3 {
 		t.Fatalf("MaxSequence after repeated compact/flush: want %d got %d", baseSeq+3, maxSeq)
 	}
-	if n.CurrentRevision() != 1 {
-		t.Fatalf("CurrentRevision after repeated compact/flush: want 1 got %d", n.CurrentRevision())
+	if n.CurrentRevision() != 2 {
+		t.Fatalf("CurrentRevision after repeated compact/flush: want 2 got %d", n.CurrentRevision())
 	}
 }
 
@@ -642,12 +648,12 @@ func TestWatchCompactionBoundary(t *testing.T) {
 	n := openNode(t)
 	c := ctx(t)
 
-	n.Put(c, "k", []byte("v1"), 0) // rev 1
-	n.Put(c, "k", []byte("v2"), 0) // rev 2
-	n.Put(c, "k", []byte("v3"), 0) // rev 3
+	_, _ = n.Put(c, "k", []byte("v1"), 0) // rev 2
+	_, _ = n.Put(c, "k", []byte("v2"), 0) // rev 3
+	_, _ = n.Put(c, "k", []byte("v3"), 0) // rev 4
 
-	// compact(3): deletes stale entries in [0,3), keeps rev 3 intact.
-	if err := n.Compact(c, 3); err != nil {
+	// compact(4): deletes stale entries below it, keeps rev 4 intact.
+	if err := n.Compact(c, 4); err != nil {
 		t.Fatalf("Compact: %v", err)
 	}
 
@@ -657,26 +663,26 @@ func TestWatchCompactionBoundary(t *testing.T) {
 		t.Errorf("Watch from deeply compacted rev: want ErrCompacted, got %v", err)
 	}
 
-	// startRev=3 is the compact boundary itself; etcd requires it to stay
-	// watchable, and the event at rev 3 must still be replayed.
-	ch3, err := n.Watch(c, "k", 3)
+	// startRev=4 is the compact boundary itself; etcd requires it to stay
+	// watchable, and the event at rev 4 must still be replayed.
+	ch4, err := n.Watch(c, "k", 4)
 	if err != nil {
 		t.Fatalf("Watch from compact watermark (startRev=compactRev): want nil, got %v", err)
 	}
 	select {
-	case ev, ok := <-ch3:
+	case ev, ok := <-ch4:
 		if !ok {
-			t.Fatalf("watch channel closed before replaying rev 3")
+			t.Fatalf("watch channel closed before replaying rev 4")
 		}
-		if ev.KV == nil || ev.KV.Revision != 3 {
-			t.Errorf("replayed event at compact watermark: want rev 3, got %+v", ev.KV)
+		if ev.KV == nil || ev.KV.Revision != 4 {
+			t.Errorf("replayed event at compact watermark: want rev 4, got %+v", ev.KV)
 		}
 	case <-time.After(2 * time.Second):
-		t.Errorf("timeout waiting for replay of rev 3")
+		t.Errorf("timeout waiting for replay of rev 4")
 	}
 
-	// startRev=4 (above compact boundary) is always fine.
-	ch, err := n.Watch(c, "k", 4)
+	// startRev=5 (above compact boundary) is always fine.
+	ch, err := n.Watch(c, "k", 5)
 	if err != nil {
 		t.Errorf("Watch above compact boundary: unexpected error %v", err)
 	} else {
@@ -927,9 +933,10 @@ func TestTxnDeleteMissingKey(t *testing.T) {
 	if !resp.Succeeded {
 		t.Error("want Succeeded=true")
 	}
-	if resp.Revision != 0 {
-		// No write should have occurred; revision stays at initial 0.
-		t.Errorf("Revision: want 0 (no-op) got %d", resp.Revision)
+	if resp.Revision != 1 {
+		// No write should have occurred; the revision stays where an empty
+		// store starts (#483).
+		t.Errorf("Revision: want 1 (no-op) got %d", resp.Revision)
 	}
 }
 

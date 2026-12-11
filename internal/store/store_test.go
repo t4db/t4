@@ -71,16 +71,72 @@ func deleteEntry(rev int64, key string, createRev, prevRev int64) wal.Entry {
 
 func TestCurrentRevision(t *testing.T) {
 	s := openMem(t)
-	if s.CurrentRevision() != 0 {
-		t.Errorf("want 0, got %d", s.CurrentRevision())
-	}
-	apply(t, s, createEntry(1, "k", []byte("v")))
+	// etcd reserves revision 1 for the store before any write (#483).
 	if s.CurrentRevision() != 1 {
 		t.Errorf("want 1, got %d", s.CurrentRevision())
 	}
-	apply(t, s, updateEntry(2, "k", []byte("v2"), 1, 1))
+	apply(t, s, createEntry(2, "k", []byte("v")))
 	if s.CurrentRevision() != 2 {
 		t.Errorf("want 2, got %d", s.CurrentRevision())
+	}
+	apply(t, s, updateEntry(3, "k", []byte("v2"), 2, 2))
+	if s.CurrentRevision() != 3 {
+		t.Errorf("want 3, got %d", s.CurrentRevision())
+	}
+}
+
+// TestRevisionBase: a store that has never been written to is on etcd's clock
+// (revision 1 is the empty state, the first write takes 2, nothing is added on
+// the wire), while a store holding a write at revision 1 — one an older binary
+// created — keeps the older clock, and the etcd surface adds 1 to it so the
+// wire revisions it served before the upgrade do not move. The decision comes
+// from the data, so it survives a reopen and a replay of an older WAL.
+func TestRevisionBase(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, rev := s.RevisionBase(), s.CurrentRevision(); got != 0 || rev != InitialRevision {
+		t.Fatalf("fresh store: base %d at rev %d, want 0 at %d", got, rev, InitialRevision)
+	}
+	apply(t, s, createEntry(2, "k", []byte("v")))
+	if got := s.RevisionBase(); got != 0 {
+		t.Fatalf("after a write on etcd's clock: base %d, want 0", got)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if s, err = Open(dir, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, rev := s.RevisionBase(), s.CurrentRevision(); got != 0 || rev != 2 {
+		t.Fatalf("reopened: base %d at rev %d, want 0 at 2", got, rev)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// An older binary's store: its first write took revision 1. A whole WAL
+	// replayed in one batch must settle the clock on that first entry, not on
+	// the batch's highest revision.
+	dir = t.TempDir()
+	if s, err = Open(dir, nil); err != nil {
+		t.Fatal(err)
+	}
+	apply(t, s, createEntry(1, "k", []byte("v")), createEntry(2, "k2", []byte("v")))
+	if got := s.RevisionBase(); got != 1 {
+		t.Fatalf("after replaying a revision-1 write: base %d, want 1", got)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if s, err = Open(dir, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if got, rev := s.RevisionBase(), s.CurrentRevision(); got != 1 || rev != 2 {
+		t.Fatalf("reopened older store: base %d at rev %d, want 1 at 2", got, rev)
 	}
 }
 
@@ -504,7 +560,8 @@ func TestWatch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 
-	ch, err := s.Watch(ctx, "/w/", 0, WatchOptions{})
+	// A live watch: the store's current revision is what a client has seen.
+	ch, err := s.Watch(ctx, "/w/", s.CurrentRevision(), WatchOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,10 +569,10 @@ func TestWatch(t *testing.T) {
 	// Apply events in a goroutine after the watcher is registered.
 	go func() {
 		apply(t, s,
-			createEntry(1, "/w/x", []byte("1")),
-			createEntry(2, "/w/y", []byte("2")),
-			createEntry(3, "/other/z", []byte("3")), // should be filtered out
-			deleteEntry(4, "/w/x", 1, 1),
+			createEntry(2, "/w/x", []byte("1")),
+			createEntry(3, "/w/y", []byte("2")),
+			createEntry(4, "/other/z", []byte("3")), // should be filtered out
+			deleteEntry(5, "/w/x", 2, 2),
 		)
 	}()
 
@@ -747,11 +804,11 @@ func TestWatchMetrics(t *testing.T) {
 	s := openMem(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	ch1, err := s.Watch(ctx, "/metrics/", 0, WatchOptions{})
+	ch1, err := s.Watch(ctx, "/metrics/", s.CurrentRevision(), WatchOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ch2, err := s.Watch(ctx, "/metrics/", 0, WatchOptions{})
+	ch2, err := s.Watch(ctx, "/metrics/", s.CurrentRevision(), WatchOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -766,8 +823,8 @@ func TestWatchMetrics(t *testing.T) {
 	beforeMatched := testutil.ToFloat64(metrics.WatchScanEntriesTotal.WithLabelValues("matched"))
 
 	apply(t, s,
-		createEntry(1, "/metrics/a", []byte("1")),
-		createEntry(2, "/other/a", []byte("2")),
+		createEntry(2, "/metrics/a", []byte("1")),
+		createEntry(3, "/other/a", []byte("2")),
 	)
 
 	for i, ch := range []<-chan Event{ch1, ch2} {

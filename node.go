@@ -1794,6 +1794,13 @@ func (n *Node) HashKV(rev int64) (KVHash, error) {
 }
 
 func (n *Node) CurrentRevision() int64 { return n.db.Load().CurrentRevision() }
+
+// RevisionBase is what the etcd API adds to this node's revisions so a store
+// written before T4 reserved revision 1 for the empty state keeps the wire
+// revisions it served then: 0 for a store on etcd's clock, 1 for an older one
+// (see internal/store.Store.RevisionBase and #483).
+func (n *Node) RevisionBase() int64 { return n.db.Load().RevisionBase() }
+
 func (n *Node) CompactRevision() int64 { return n.db.Load().CompactRevision() }
 func (n *Node) Config() Config         { return n.cfg }
 func (n *Node) IsLeader() bool         { return n.loadRole() != roleFollower }

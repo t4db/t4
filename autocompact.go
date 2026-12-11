@@ -21,12 +21,12 @@ func (n *Node) initRevisionSampler() {
 		atomic.StoreInt64(&n.lastRevisionSampleUnix, ts.UnixNano())
 		return
 	}
-	rev := n.db.Load().CurrentRevision()
-	if rev == 0 {
+	db := n.db.Load()
+	if !db.HasWrites() {
 		return
 	}
-	now := time.Now()
-	if err := n.db.Load().RevisionSample(rev, now); err != nil {
+	rev, now := db.CurrentRevision(), time.Now()
+	if err := db.RevisionSample(rev, now); err != nil {
 		n.log.Warnf("t4: auto-compact startup sample: %v", err)
 		return
 	}

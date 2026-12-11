@@ -28,7 +28,7 @@ func TestRecoverCommitsInChunks(t *testing.T) {
 	if err := s.Recover(bad); !errors.Is(err, errRevisionRewrite) {
 		t.Fatalf("a rewrite in the last chunk: %v", err)
 	}
-	if s.CurrentRevision() != 0 || s.LastSequence() != 0 {
+	if s.CurrentRevision() != InitialRevision || s.LastSequence() != 0 {
 		t.Fatalf("a refused replay applied up to rev %d seq %d", s.CurrentRevision(), s.LastSequence())
 	}
 

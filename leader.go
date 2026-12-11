@@ -1010,7 +1010,7 @@ func (n *Node) runCheckpoint(ctx context.Context) (int64, bool) {
 	n.waitQueued()
 	db := n.db.Load()
 	rev := db.CurrentRevision()
-	if rev == 0 {
+	if !db.HasWrites() {
 		n.fenceMu.Unlock()
 		return 0, false
 	}

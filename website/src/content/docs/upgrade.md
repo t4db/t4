@@ -10,6 +10,7 @@ What operators need to know to move a running T4 deployment from one v1.x releas
 - A newer v1.x binary can open a data directory and an object-store prefix written by any older v1.x binary.
 - Newer v1.x can also add fields, flags, default values, exported types, and metrics — but never remove or change the meaning of existing ones without a major version bump.
 - Default values listed in the [defaults table](/v1-compatibility/#configuration) do not change across v1.x unless explicitly documented as tuning guidance.
+- The revisions a data directory serves on the etcd API do not change when a newer binary opens it. Since v1.8 a *newly created* database numbers revisions as etcd does — revision 1 is the state before any write, the first write takes 2 — which makes the Go API's revisions the ones the etcd API reports. A database created before v1.8 took revision 1 for its first write and keeps that numbering for life; its etcd API adds 1, as it always did, and its Go API stays one below the wire (`Node.RevisionBase()` reports the difference). An older binary reading a database created by v1.8 or later reports every revision one *above* what this one does — revisions never go backwards, but a downgrade shifts them.
 
 ## What fails closed
 

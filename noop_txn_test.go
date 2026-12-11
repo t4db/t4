@@ -92,8 +92,8 @@ func TestNoopTxnAnswersBeforeInFlightWrite(t *testing.T) {
 	req := TxnRequest{Conditions: []TxnCondition{{Key: "/k", Target: TxnCondValue, Result: TxnCondEqual, Value: []byte("v2")}}}
 	select {
 	case r := <-goTxn(n, req):
-		if r.err != nil || r.resp.Succeeded || r.resp.Revision != 1 {
-			t.Fatalf("txn = %+v, %v; want failed at revision 1, ordered before the in-flight v2", r.resp, r.err)
+		if r.err != nil || r.resp.Succeeded || r.resp.Revision != 2 {
+			t.Fatalf("txn = %+v, %v; want failed at revision 2, ordered before the in-flight v2", r.resp, r.err)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("txn waited for an in-flight write it did not need")
@@ -123,8 +123,8 @@ func TestNoopTxnWaitsForObservedWrite(t *testing.T) {
 		t.Fatalf("Put: %v", err)
 	}
 	r := <-txnC
-	if r.err != nil || r.resp.Succeeded || r.resp.Revision != 2 {
-		t.Fatalf("txn = %+v, %v; want failed at revision 2 (the write it compared against)", r.resp, r.err)
+	if r.err != nil || r.resp.Succeeded || r.resp.Revision != 3 {
+		t.Fatalf("txn = %+v, %v; want failed at revision 3 (the write it compared against)", r.resp, r.err)
 	}
 	if kv, _ := n.Get("/other"); kv != nil {
 		t.Fatalf("failed txn wrote /other: %+v", kv)

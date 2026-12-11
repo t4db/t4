@@ -143,8 +143,8 @@ func (s *Store) ensureLeaseIdx(log logger) error {
 	v, closer, err := s.db.Get(metaCurrentRevKey)
 	switch {
 	case err == pebble.ErrNotFound:
-		if s.currentRev == 0 {
-			return nil // nothing applied yet
+		if s.lastSeq == 0 {
+			return nil // nothing applied yet (currentRev starts at InitialRevision)
 		}
 	case err != nil:
 		return fmt.Errorf("store: read current rev: %w", err)
@@ -208,7 +208,7 @@ func (s *Store) rebuildLeaseIdx() (int, error) {
 	if err := iter.Error(); err != nil {
 		return n, fmt.Errorf("store: lease idx rebuild scan: %w", err)
 	}
-	if err := b.Set(metaCurrentRevKey, encodeCurrentRev(s.currentRev), pebble.NoSync); err != nil {
+	if err := b.Set(metaCurrentRevKey, encodeCurrentRev(s.currentRev, s.etcdClock.Load()), pebble.NoSync); err != nil {
 		return n, fmt.Errorf("store: set current rev: %w", err)
 	}
 	if err := b.Commit(pebble.Sync); err != nil {

@@ -260,6 +260,15 @@ IsLeader() bool          // true for leader and single-node roles
 Config() Config          // returns the configuration used to open the node
 ```
 
+Revisions follow etcd's clock: revision 1 is the store before any write, and
+the first write lands at revision 2. `CurrentRevision()` on a fresh node
+returns 1, and a read pinned to revision 1 is valid and returns nothing. A data
+directory created by a release before v1.8 keeps the numbering it was written
+with — its first write took revision 1 — so `CurrentRevision()` there is one
+below the revision the etcd API reports; `RevisionBase()` is that difference (0
+or 1). Nothing else about the etcd API surface changes with it: the wire
+revisions a store serves never move.
+
 ---
 
 ## KeyValue

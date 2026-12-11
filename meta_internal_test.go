@@ -67,8 +67,10 @@ func TestMetaFormatFixedAtCreation(t *testing.T) {
 	if ok, err := n.MetaEnabled(); err != nil || !ok {
 		t.Fatalf("new database: MetaEnabled = %v, %v; want true", ok, err)
 	}
-	if rev, seq := n.CurrentRevision(), n.db.Load().LastSequence(); rev != 0 || seq != 1 {
-		t.Fatalf("new database: rev=%d seq=%d, want the format marker as the only entry (rev=0 seq=1)", rev, seq)
+	// The marker consumes a sequence but no revision, so the revision is
+	// still the one an unwritten store reports (#483).
+	if rev, seq := n.CurrentRevision(), n.db.Load().LastSequence(); rev != 1 || seq != 1 {
+		t.Fatalf("new database: rev=%d seq=%d, want the format marker as the only entry (rev=1 seq=1)", rev, seq)
 	}
 	if err := n.MetaPut(ctx, "k", []byte("v")); err != nil {
 		t.Fatalf("new database: MetaPut: %v", err)
