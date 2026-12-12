@@ -10,6 +10,7 @@ import (
 
 	"github.com/t4db/t4/internal/election"
 	"github.com/t4db/t4/internal/peer"
+	istore "github.com/t4db/t4/internal/store"
 )
 
 // Leader lease.
@@ -342,6 +343,27 @@ func (n *Node) leaderKnownFence() election.Fence {
 	db := n.db.Load()
 	pos := db.LeaderKnownPosition()
 	return election.Fence{Rev: db.CurrentRevision(), Seq: pos.Seq, Term: pos.Term}
+}
+
+// localFence returns what this node may claim when it writes the leader lock
+// at startup: its applied position, or its local WAL tail where that is
+// later. The tail counts because it is fsynced and a node that becomes
+// leader replays it (recoverLocalWALBeforeLeadership) — and it has to count,
+// because a leader moves the fence past a batch before it applies it (#443),
+// so the fence in the lock is routinely ahead of what the leader had applied
+// when it crashed. Judging a restart by the applied position alone would
+// refuse one that holds every acknowledged write.
+func (n *Node) localFence() election.Fence {
+	f := n.committedFence()
+	if tail := n.flog.walLast; (istore.Position{Term: f.Term, Seq: f.Seq}).Less(tail) {
+		f.Seq, f.Term = tail.Seq, tail.Term
+		if len(n.flog.pending) > 0 {
+			if rev := n.flog.pending[len(n.flog.pending)-1].Revision; rev > f.Rev {
+				f.Rev = rev // lock records of earlier releases fence by revision
+			}
+		}
+	}
+	return f
 }
 
 // fenced records a successful lock write whose CommittedRev covers seq.

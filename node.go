@@ -1112,7 +1112,13 @@ func (n *Node) electAndStart(bgCtx context.Context) error {
 	defer cancel()
 
 	acquireStart := time.Now()
-	rec, won, err := lock.TryAcquire(ctx, n.term, n.committedFence())
+	rec, won, err := lock.TryAcquire(ctx, n.term, n.localFence())
+	if errors.Is(err, election.ErrBehindFence) {
+		// This node's data directory is missing writes the cluster
+		// acknowledged, so it must not lead (#484). Wait for a node that
+		// holds them instead of claiming the lock at a lower fence.
+		rec, err = n.awaitLeaderAhead(bgCtx, lock, rec)
+	}
 	if err != nil {
 		return fmt.Errorf("t4: election: %w", err)
 	}
@@ -1129,6 +1135,48 @@ func (n *Node) electAndStart(bgCtx context.Context) error {
 	metrics.ElectionsTotal.WithLabelValues("lost").Inc()
 	n.log.Infof("t4: following leader at %s (term=%d)", rec.LeaderAddr, rec.Term)
 	return nil
+}
+
+// fencedLeaderWait bounds how long a node behind the leader lock's fence
+// waits for a node that holds the missing writes to take over. Long enough
+// for the lock's lease to expire and a follower to win (election.FastTTL plus
+// a takeover), after which there is nothing left to wait for. A var for tests.
+var fencedLeaderWait = 30 * time.Second
+
+// awaitLeaderAhead waits for a node that holds the writes this one is missing
+// to take the leader lock, after the lock's fence blocked this node from
+// taking it (#484).
+//
+// Local state is behind what some leader already acknowledged: the data
+// directory was replaced, or a crash lost WAL segments that had been written.
+// Leading from here would serve reads without those writes and make the
+// followers that do hold them discard their logs to follow this one. Those
+// peers pass the fence, so one of them takes over once the lock's lease
+// expires, and this node follows it and catches up from its stream.
+//
+// If none does, startup fails rather than continuing without the writes.
+func (n *Node) awaitLeaderAhead(bgCtx context.Context, lock *election.Lock, fenced *election.LockRecord) (*election.LockRecord, error) {
+	ctx, cancel := context.WithTimeout(bgCtx, fencedLeaderWait)
+	defer cancel()
+	have := n.localFence()
+	n.log.Errorf("t4: this node is at term=%d seq=%d rev=%d but the leader lock records term=%d seq=%d rev=%d: its data directory is missing writes this cluster acknowledged, so it will not lead. Waiting for a node that holds them to take over. If none can, delete the %q object to let this node lead without those writes.",
+		have.Term, have.Seq, have.Rev,
+		fenced.CommittedTerm, fenced.CommittedSeq, fenced.CommittedRev, election.LockKey)
+	for {
+		select {
+		case <-time.After(250 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, fmt.Errorf("behind the lock's fence (term=%d seq=%d) and no node holding the missing writes took over: %w",
+				fenced.CommittedTerm, fenced.CommittedSeq, ctx.Err())
+		}
+		rec, err := lock.Read(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if rec != nil && rec.NodeID != n.cfg.NodeID && !rec.Released() {
+			return rec, nil
+		}
+	}
 }
 
 // gracefulLeaderShutdown drains in-flight writes, uploads the WAL synchronously
