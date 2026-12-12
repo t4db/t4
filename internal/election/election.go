@@ -246,6 +246,11 @@ func (l *Lock) TakeOver(ctx context.Context, floorTerm uint64, candidate Fence, 
 // the caller at the given term.
 var ErrNotOwner = errors.New("election: lock held by another leader")
 
+// ErrBehindFence is returned when a lock write would lower the fence the
+// lock already records, which only a node missing acknowledged writes
+// attempts (#484).
+var ErrBehindFence = errors.New("election: candidate is behind the fence recorded in the lock")
+
 // Relinquish marks the lock as released by a leader that has stopped serving:
 // LastSeenNano is cleared, so no candidate waits out the liveness TTL, while
 // the fence keeps fencing out candidates that are behind. It writes only if
@@ -349,6 +354,17 @@ func (l *Lock) readWithETag(ctx context.Context) (*lockWithETag, error) {
 // Stamps the record as renewed now, in fast mode, so that a freshly elected
 // leader is immediately visible as alive to any follower checking liveness.
 func (l *Lock) writeAtomic(ctx context.Context, newTerm uint64, fence Fence, observed *lockWithETag) (*LockRecord, bool, error) {
+	// The fence only guarantees that a leader holds every acknowledged write
+	// (docs/design/fast-takeover.md) while no lock write lowers it. TakeOver
+	// checks this before it calls us, but only for a lock another node holds:
+	// a node reclaiming its own lock after losing local state would otherwise
+	// install a fence below what it had already acknowledged, and the
+	// followers that still hold those writes would discard their logs to
+	// follow it (#484).
+	if observed.rec != nil && observed.rec.Blocks(fence) {
+		return observed.rec, false, ErrBehindFence
+	}
+
 	rec := &LockRecord{
 		NodeID:        l.nodeID,
 		Term:          newTerm,
