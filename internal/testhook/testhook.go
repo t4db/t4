@@ -41,3 +41,7 @@ var BeforeFollowerApply atomic.Pointer[func(entries []wal.Entry)]
 // lock, before it catches up from object storage. Tests use it to make that
 // catch-up outlast the lease.
 var BeforeLeaderCatchUp atomic.Pointer[func()]
+
+// LeaderAppendBatch, if set, runs before the leader appends a batch to its
+// WAL; an error it returns fails the append.
+var LeaderAppendBatch atomic.Pointer[func(entries []*wal.Entry) error]
