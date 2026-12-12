@@ -15,7 +15,7 @@ import (
 // leader dies and F2 loses object storage. F1 can catch up from object storage
 // past the lock's fence, but still lacks acknowledged writes that only F2
 // holds, so it must not take over. Once F2 reaches object storage again, it
-// takes over with every write (docs/design/takeover-fence.md).
+// takes over with every write (docs/design/fast-takeover.md).
 func TestTakeoverWaitsForNodeWithAcknowledgedWrites(t *testing.T) {
 	shared := object.NewMem()
 	type member struct {

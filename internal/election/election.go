@@ -58,7 +58,7 @@ type LockRecord struct {
 	CommittedTerm uint64 `json:"committed_term,omitempty"`
 	// ObjectStoreComplete is set while object storage holds every write the
 	// leader acknowledged, so that a candidate may catch up from it past the
-	// fence (docs/design/takeover-fence.md).
+	// fence (docs/design/fast-takeover.md).
 	ObjectStoreComplete bool `json:"object_store_complete,omitempty"`
 	// InSync lists the followers that promise this leader not to take over
 	// (see peer.PromiseTTL); the leader's lease depends on their promises

@@ -8,7 +8,7 @@ import (
 	"github.com/cockroachdb/pebble"
 )
 
-// Positions (docs/design/takeover-fence.md). A node's position in the log is
+// Positions (docs/design/fast-takeover.md). A node's position in the log is
 // the sequence of its last applied entry and that entry's term. The store
 // keeps two: the position of everything applied (lastSeq, lastTerm), and the
 // node's leader-known position, advanced only by entries a leader streamed to

@@ -136,7 +136,7 @@ func TestReplicatedLeaderDoesNotFlushPerBatch(t *testing.T) {
 // acknowledging it even with WALSyncUpload=false: object storage is then the
 // only other copy of a write, and a candidate may catch up from it only while
 // the lock records that it holds every acknowledged write
-// (docs/design/takeover-fence.md).
+// (docs/design/fast-takeover.md).
 func TestLeaderWithoutFollowersUploadsDespiteOptOut(t *testing.T) {
 	store := object.NewMem()
 	addr := freeLocalAddr(t)
