@@ -179,7 +179,7 @@ type Config struct {
 	// acknowledging it, also whatever this is set to: object storage is then
 	// the only other copy of a write, and a follower may catch up from it and
 	// take over only while it holds every acknowledged write
-	// (docs/design/takeover-fence.md). This setting therefore only matters in
+	// (docs/design/fast-takeover.md). This setting therefore only matters in
 	// single-node mode.
 	WALSyncUpload *bool
 

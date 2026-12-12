@@ -840,7 +840,7 @@ func (n *Node) commitLoop(ctx context.Context) {
 // With no follower connected it always must, whatever WALSyncUpload says:
 // object storage is then the only other copy of a write, and a candidate
 // catches up from it only while it holds every acknowledged write
-// (docs/design/takeover-fence.md). Wait mode none opts out of replication
+// (docs/design/fast-takeover.md). Wait mode none opts out of replication
 // durability, and with it of this.
 //
 // With some followers connected but fewer than cfg.FollowerWaitMode's ACK

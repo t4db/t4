@@ -353,7 +353,7 @@ type Node struct {
 	// what the lock's ObjectStoreComplete may say: true from any attempt to
 	// write true (it may land though the write reports an error), false only
 	// once a write of false succeeded. A write is acknowledged only while they
-	// agree (docs/design/takeover-fence.md).
+	// agree (docs/design/fast-takeover.md).
 	objectStoreComplete     atomic.Bool
 	lockObjectStoreComplete atomic.Bool
 	// inSync is the followers whose promises the lease depends on: those

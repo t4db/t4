@@ -239,7 +239,7 @@ func (n *Node) attemptPromotion(bgCtx context.Context, lock *election.Lock, grac
 	// leader, not what it restored from object storage. Object storage can hold
 	// more than the fence covers and less than the leader acknowledged, so
 	// catching up from it could carry this node past the fence while it still
-	// lacks writes another node holds (docs/design/takeover-fence.md).
+	// lacks writes another node holds (docs/design/fast-takeover.md).
 	candidate := n.leaderKnownFence()
 	if existing != nil && existing.NodeID == n.cfg.NodeID {
 		// Its own lock: every entry it holds, it wrote or received as a
