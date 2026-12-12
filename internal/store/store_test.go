@@ -771,18 +771,20 @@ func TestWatchLiveTxnFanout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 
-	ch, err := s.Watch(ctx, "/txn/", 0, WatchOptions{})
+	// The store's current revision is what a client has seen: on etcd's clock
+	// a fresh store sits at 1 and its first write lands at 2 (#483).
+	ch, err := s.Watch(ctx, "/txn/", s.CurrentRevision(), WatchOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	entry := wal.Entry{
-		Revision: 1,
+		Revision: 2,
 		Term:     1,
 		Op:       wal.OpTxn,
 		Value: wal.EncodeTxnOps([]wal.TxnSubOp{
-			{Op: wal.OpCreate, Key: "/txn/a", Value: []byte("a"), CreateRevision: 1},
-			{Op: wal.OpCreate, Key: "/other/b", Value: []byte("b"), CreateRevision: 1},
-			{Op: wal.OpCreate, Key: "/txn/c", Value: []byte("c"), CreateRevision: 1},
+			{Op: wal.OpCreate, Key: "/txn/a", Value: []byte("a"), CreateRevision: 2},
+			{Op: wal.OpCreate, Key: "/other/b", Value: []byte("b"), CreateRevision: 2},
+			{Op: wal.OpCreate, Key: "/txn/c", Value: []byte("c"), CreateRevision: 2},
 		}),
 	}
 	apply(t, s, entry)
@@ -790,8 +792,8 @@ func TestWatchLiveTxnFanout(t *testing.T) {
 	for _, wantKey := range []string{"/txn/a", "/txn/c"} {
 		select {
 		case ev := <-ch:
-			if ev.KV.Key != wantKey || ev.KV.Revision != 1 {
-				t.Fatalf("watch txn event: want key=%q rev=1 got key=%q rev=%d", wantKey, ev.KV.Key, ev.KV.Revision)
+			if ev.KV.Key != wantKey || ev.KV.Revision != 2 {
+				t.Fatalf("watch txn event: want key=%q rev=2 got key=%q rev=%d", wantKey, ev.KV.Key, ev.KV.Revision)
 			}
 		case <-ctx.Done():
 			t.Fatalf("timeout waiting for txn key %q", wantKey)
