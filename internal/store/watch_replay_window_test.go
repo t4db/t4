@@ -140,15 +140,16 @@ func TestWatchDispatchAcrossWindowsDeliversBurst(t *testing.T) {
 	defer cancel()
 
 	// Watch from HEAD, so everything below arrives through live dispatch
-	// rather than replay.
-	ch, err := s.Watch(ctx, "/reg/", 0, WatchOptions{})
+	// rather than replay. On etcd's clock a fresh store sits at revision 1 and
+	// its first write lands at 2 (#483), so the burst starts there.
+	ch, err := s.Watch(ctx, "/reg/", s.CurrentRevision(), WatchOptions{})
 	if err != nil {
 		t.Fatalf("Watch: %v", err)
 	}
 
 	const burst = 11
 	for i := 1; i <= burst; i++ {
-		apply(t, s, createEntry(int64(i), fmt.Sprintf("/reg/k%02d", i), []byte(fmt.Sprint("v", i))))
+		apply(t, s, createEntry(int64(i)+1, fmt.Sprintf("/reg/k%02d", i), []byte(fmt.Sprint("v", i))))
 	}
 
 	for i := 1; i <= burst; i++ {
@@ -160,7 +161,7 @@ func TestWatchDispatchAcrossWindowsDeliversBurst(t *testing.T) {
 			if ev.Type == EventProgress {
 				continue
 			}
-			if ev.KV.Revision != int64(i) {
+			if ev.KV.Revision != int64(i)+1 {
 				t.Fatalf("event %d arrived at revision %d; the burst was reordered or lost", i, ev.KV.Revision)
 			}
 		case <-ctx.Done():
