@@ -91,8 +91,14 @@ func (n *Node) restoreDBFromCheckpoint(ctx context.Context, minTerm uint64, forc
 // restoreDBFromCheckpoint).
 func (n *Node) restoreManifest(ctx context.Context, manifest *checkpoint.Manifest, force bool) (bool, error) {
 	var err error
-	n.log.Infof("t4: node at rev=%d seq=%d is behind checkpoint rev=%d seq=%d — restoring in place",
-		n.db.Load().CurrentRevision(), n.db.Load().LastSequence(), manifest.Revision, manifest.LastSequence)
+	// A forced restore discards this node's log (#441), so it may well be
+	// ahead of the checkpoint: say which way round it is.
+	rel := "is behind"
+	if n.db.Load().LastSequence() > manifest.LastSequence {
+		rel = "is ahead of"
+	}
+	n.log.Infof("t4: node at rev=%d seq=%d %s checkpoint rev=%d seq=%d — restoring in place",
+		n.db.Load().CurrentRevision(), n.db.Load().LastSequence(), rel, manifest.Revision, manifest.LastSequence)
 
 	pebbleDir := filepath.Join(n.cfg.DataDir, "db")
 	tmpDir := pebbleDir + ".resync"

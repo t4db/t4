@@ -2,6 +2,7 @@ package election
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -273,5 +274,49 @@ func TestLockRecordsFenceAndFlag(t *testing.T) {
 	}
 	if got.Fence() != (Fence{Rev: 5, Seq: 7, Term: 2}) {
 		t.Fatalf("relinquish lowered the fence: %+v", got.Fence())
+	}
+}
+
+// TestReclaimBehindFenceRefused: a node that lost local state restarts, finds
+// its own lock, and must not reclaim it at a fence below the one recorded —
+// the followers holding those writes would discard their logs to follow it
+// (#484). Same for a takeover of its own lock.
+func TestReclaimBehindFenceRefused(t *testing.T) {
+	store := object.NewMem()
+	l := newLockShared(store, "node-1", "localhost:2380")
+	held := Fence{Rev: 84, Seq: 84, Term: 2}
+	if _, won, err := l.TryAcquire(context.Background(), 1, held); err != nil || !won {
+		t.Fatalf("first acquire: won=%v err=%v", won, err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		fence Fence
+	}{
+		{"wiped data dir", Fence{}},
+		{"lost WAL segments", Fence{Rev: 50, Seq: 51, Term: 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, won, err := l.TryAcquire(context.Background(), 2, tc.fence)
+			if won || !errors.Is(err, ErrBehindFence) {
+				t.Errorf("TryAcquire: want ErrBehindFence, got won=%v err=%v", won, err)
+			}
+			if rec == nil || rec.CommittedSeq != held.Seq {
+				t.Errorf("lock fence must be left alone, got %+v", rec)
+			}
+			if _, won, err := l.TakeOver(context.Background(), 2, tc.fence, nil); won || !errors.Is(err, ErrBehindFence) {
+				t.Errorf("TakeOver: want ErrBehindFence, got won=%v err=%v", won, err)
+			}
+		})
+	}
+
+	// Its disk intact, the same node reclaims the lock: a leader fences a
+	// batch before it applies it (#443), so an equal fence is the normal case.
+	rec, won, err := l.TryAcquire(context.Background(), 2, held)
+	if err != nil || !won {
+		t.Fatalf("reclaim at the recorded fence: won=%v err=%v", won, err)
+	}
+	if rec.Term != 3 {
+		t.Errorf("Term: want 3 got %d", rec.Term)
 	}
 }

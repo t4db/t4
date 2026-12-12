@@ -29,11 +29,15 @@ CoversFence(candidate) ==
 
 Attempt(operation, node, floor, candidate, expired) ==
     LET ownOrAbsent == lock[1] \in {0, node}
-        mayWrite == \/ ownOrAbsent
-                    \/ /\ operation = 2
-                       /\ expired
-                       /\ floor >= lock[2]
-                       /\ CoversFence(candidate)
+        \* No write may lower the recorded fence, its owner's included: a
+        \* node that lost local state would otherwise reclaim its own lock
+        \* below what it had acknowledged. CoversFence holds vacuously while
+        \* the lock is absent.
+        mayWrite == /\ CoversFence(candidate)
+                    /\ \/ ownOrAbsent
+                       \/ /\ operation = 2
+                          /\ expired
+                          /\ floor >= lock[2]
         nextTerm == IF floor >= lock[2] THEN floor + 1 ELSE lock[2] + 1
     IN /\ (~mayWrite \/ nextTerm <= MaxTerm)
        /\ call' = <<operation, node, floor, candidate[1], candidate[2],
@@ -55,6 +59,13 @@ TypeOK ==
 
 TermNeverRegresses == [][lock'[2] >= lock[2]]_Vars
 RefusalPreservesLock == [][~won' => lock' = lock]_Vars
+\* The fence the lock records never moves backward, whoever writes it.
+FenceNeverRegresses ==
+    [][won' => IF lock[4] = 0 /\ lock[5] = 0
+               THEN lock'[3] >= lock[3]
+               ELSE \/ lock'[5] > lock[5]
+                    \/ /\ lock'[5] = lock[5]
+                       /\ lock'[4] >= lock[4]]_Vars
 TakeoverRespectsFence ==
     [][(call'[1] = 2 /\ lock[1] \notin {0, call'[2]} /\ won') =>
        (call'[7] /\ call'[3] >= lock[2] /\ CoversFence(<<call'[4], call'[5], call'[6]>>))]_Vars
