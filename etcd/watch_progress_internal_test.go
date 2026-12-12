@@ -53,9 +53,9 @@ func TestDrainWatchProgressPinsToDeliveredRevision(t *testing.T) {
 
 	sub.requestProgress()
 	resp := recvOne(t, sendCh)
-	if got, want := resp.Header.Revision, toEtcdRevision(2); got != want {
+	if got, want := resp.Header.Revision, toEtcdRevision(2, 0); got != want {
 		t.Errorf("progress before any delivery: revision = %d, want %d (live clock is %d)",
-			got, want, toEtcdRevision(liveRev))
+			got, want, toEtcdRevision(liveRev, 0))
 	}
 	if resp.WatchId != 7 {
 		t.Errorf("progress WatchId = %d, want 7", resp.WatchId)
@@ -73,7 +73,7 @@ func TestDrainWatchProgressPinsToDeliveredRevision(t *testing.T) {
 	}
 
 	sub.requestProgress()
-	if got, want := recvOne(t, sendCh).Header.Revision, toEtcdRevision(3); got != want {
+	if got, want := recvOne(t, sendCh).Header.Revision, toEtcdRevision(3, 0); got != want {
 		t.Errorf("progress after delivering rev 3: revision = %d, want %d", got, want)
 	}
 }
@@ -102,7 +102,7 @@ func TestSubscribeWatchSeedsStartRevision(t *testing.T) {
 	sub, err := srv.subscribeWatch(wctx, &etcdserverpb.WatchCreateRequest{
 		Key:           []byte("/"),
 		RangeEnd:      []byte("0"),
-		StartRevision: toEtcdRevision(2),
+		StartRevision: toEtcdRevision(2, 0),
 	})
 	if err != nil {
 		t.Fatalf("subscribeWatch: %v", err)
@@ -170,17 +170,17 @@ func TestDrainWatchHoldsIncompleteRevision(t *testing.T) {
 	// An event of revision 6 seals 5, which ships whole; 6 is held back.
 	put("/c", 6)
 	resp := recvOne(t, sendCh)
-	if len(resp.Events) != 2 || resp.Header.Revision != toEtcdRevision(5) {
+	if len(resp.Events) != 2 || resp.Header.Revision != toEtcdRevision(5, 0) {
 		t.Fatalf("got %d events at header revision %d, want revision 5's 2 events at %d",
-			len(resp.Events), resp.Header.Revision, toEtcdRevision(5))
+			len(resp.Events), resp.Header.Revision, toEtcdRevision(5, 0))
 	}
 	quiet()
 
 	// A progress marker seals 6.
 	events <- t4.Event{Type: t4.EventProgress, Revision: 6}
-	if resp := recvOne(t, sendCh); len(resp.Events) != 1 || resp.Header.Revision != toEtcdRevision(6) {
+	if resp := recvOne(t, sendCh); len(resp.Events) != 1 || resp.Header.Revision != toEtcdRevision(6, 0) {
 		t.Fatalf("got %d events at header revision %d, want revision 6's event at %d",
-			len(resp.Events), resp.Header.Revision, toEtcdRevision(6))
+			len(resp.Events), resp.Header.Revision, toEtcdRevision(6, 0))
 	}
 
 	// Revision 7 is still open when the channel closes: dropped, not sent.

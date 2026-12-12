@@ -24,7 +24,7 @@ func TestInspectMeta(t *testing.T) {
 	}
 
 	out := stdout.String()
-	if !strings.Contains(out, "Current revision:  4") {
+	if !strings.Contains(out, "Current revision:  5") {
 		t.Fatalf("expected current revision in output, got:\n%s", out)
 	}
 	if !strings.Contains(out, "Total keys:        2") {
@@ -53,7 +53,7 @@ func TestInspectGetJSON(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &kv); err != nil {
 		t.Fatalf("decode inspect get json: %v\noutput=%s", err, stdout.String())
 	}
-	if kv.Key != "/alpha" || kv.Revision != 1 || string(kv.Value) != "one" {
+	if kv.Key != "/alpha" || kv.Revision != 2 || string(kv.Value) != "one" {
 		t.Fatalf("unexpected kv: %+v", kv)
 	}
 }
@@ -140,13 +140,13 @@ func TestInspectHistory(t *testing.T) {
 	}
 
 	out := stdout.String()
-	if !strings.Contains(out, "2    put") {
+	if !strings.Contains(out, "3    put") {
 		t.Fatalf("expected initial put in history output, got:\n%s", out)
 	}
-	if !strings.Contains(out, "3    delete") {
+	if !strings.Contains(out, "4    delete") {
 		t.Fatalf("expected delete in history output, got:\n%s", out)
 	}
-	if !strings.Contains(out, "4    put") {
+	if !strings.Contains(out, "5    put") {
 		t.Fatalf("expected recreate put in history output, got:\n%s", out)
 	}
 }
@@ -158,7 +158,7 @@ func TestInspectDiffJSON(t *testing.T) {
 	cmd := NewRootCmd()
 	cmd.SetOut(stdout)
 	cmd.SetErr(stdout)
-	cmd.SetArgs([]string{"inspect", "diff", "--data-dir", dataDir, "--from-rev", "2", "--to-rev", "4", "--json"})
+	cmd.SetArgs([]string{"inspect", "diff", "--data-dir", dataDir, "--from-rev", "3", "--to-rev", "5", "--json"})
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("inspect diff: %v", err)
 	}
@@ -184,7 +184,7 @@ func TestInspectDiffJSON(t *testing.T) {
 	if change.Key != "/beta" || change.Type != "created" {
 		t.Fatalf("unexpected change summary: %+v", change)
 	}
-	if change.FirstRevision != 2 || change.LastRevision != 4 || change.Operations != 3 {
+	if change.FirstRevision != 3 || change.LastRevision != 5 || change.Operations != 3 {
 		t.Fatalf("unexpected revision summary: %+v", change)
 	}
 	if change.BeforeValue != "(absent)" || change.AfterValue != "\"three\"" {

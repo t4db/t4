@@ -65,7 +65,7 @@ func (s *Server) RangeStream(r *etcdserverpb.RangeRequest, stream etcdserverpb.K
 	}
 	readRev := head
 	if r.Revision > 0 {
-		readRev = fromEtcdRevision(r.Revision)
+		readRev = fromEtcdRevision(r.Revision, s.revBase())
 		if compactRev := s.node.CompactRevision(); compactRev > 0 && readRev < compactRev {
 			return rpctypes.ErrGRPCCompacted
 		}
@@ -216,7 +216,7 @@ func (sc rangeStreamScan) pastEnd(key string) bool {
 }
 
 func (sc rangeStreamScan) convert(kvs []*t4.KeyValue) []*mvccpb.KeyValue {
-	batch := newRangeBatch(kvs)
+	batch := newRangeBatch(kvs, sc.s.revBase())
 	out := make([]*mvccpb.KeyValue, 0, len(kvs))
 	for _, kv := range kvs {
 		out = append(out, batch.rangeKV(kv, sc.r))

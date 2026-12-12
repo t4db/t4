@@ -287,11 +287,11 @@ func TestCanceledWriteLeavesNoGap(t *testing.T) {
 	if got := n.db.Load().LastSequence(); got != baseSeq+3 {
 		t.Fatalf("LastSequence after seed/cancel/commit = %d, want %d", got, baseSeq+3)
 	}
-	if got := n.db.Load().CurrentRevision(); got != 3 {
-		t.Fatalf("CurrentRevision after seed/cancel/commit = %d, want 3", got)
+	if got := n.db.Load().CurrentRevision(); got != 4 {
+		t.Fatalf("CurrentRevision after seed/cancel/commit = %d, want 4", got)
 	}
-	if kv, err := n.Get("/gap/canceled"); err != nil || kv == nil || kv.Revision != 2 {
-		t.Fatalf("canceled write: %+v, %v; want it written at revision 2", kv, err)
+	if kv, err := n.Get("/gap/canceled"); err != nil || kv == nil || kv.Revision != 3 {
+		t.Fatalf("canceled write: %+v, %v; want it written at revision 3", kv, err)
 	}
 }
 

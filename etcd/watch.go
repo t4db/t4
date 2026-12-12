@@ -164,7 +164,7 @@ func (s *Server) Watch(stream etcdserverpb.Watch_WatchServer) error {
 							Header:          s.header(),
 							WatchId:         id,
 							Canceled:        true,
-							CompactRevision: toEtcdRevision(s.node.CompactRevision()),
+							CompactRevision: toEtcdRevision(s.node.CompactRevision(), s.revBase()),
 						},
 					}:
 					case <-ctx.Done():
@@ -261,10 +261,11 @@ func (s *Server) subscribeWatch(wctx context.Context, cr *etcdserverpb.WatchCrea
 	// below its start point; a live watch begins after the current revision.
 	// Sampling first means a commit racing the subscribe is under-reported
 	// rather than claimed as delivered — the safe direction.
-	startRev := fromEtcdRevision(cr.StartRevision)
+	startRev := fromEtcdRevision(cr.StartRevision, s.revBase())
 	if cr.StartRevision == 1 {
-		// Wire revision 1 is the empty store: replay from the first write.
-		// fromEtcdRevision maps it to 0, which Node.Watch reads as "now".
+		// Wire revision 1 is the empty store: replay from the first write. On
+		// an older store's clock fromEtcdRevision maps it to 0, which
+		// Node.Watch reads as "now".
 		startRev = 1
 	}
 	lastRev := startRev - 1
@@ -476,7 +477,7 @@ func (s *Server) drainWatch(wctx context.Context, watchID int64, sub *watchSubsc
 	// pendingRevs holds their revisions. Their messages come from batch.
 	var pending []*mvccpb.Event
 	var pendingRevs []int64
-	batch := newProtoBatch(1, watchProtoChunkMax)
+	batch := newProtoBatch(1, watchProtoChunkMax, s.revBase())
 	// sealedRev is the revision through which this watch has read every
 	// event off the channel. The channel carries one event at a time, so the
 	// newest revision may still be arriving; it is sealed by a progress marker

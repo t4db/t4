@@ -207,9 +207,8 @@ func TestLeaseGrantHeaderNotBehindLeader(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Wire revisions are one above internal ones.
-		if g.Header.Revision < rev+1 {
-			t.Fatalf("LeaseGrant header revision %d is behind the acknowledged write at %d", g.Header.Revision, rev+1)
+		if g.Header.Revision < rev {
+			t.Fatalf("LeaseGrant header revision %d is behind the acknowledged write at %d", g.Header.Revision, rev)
 		}
 	}
 }

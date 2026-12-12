@@ -279,8 +279,7 @@ func TestCompatKVCompactError(t *testing.T) {
 	staleRev := r1.Header.Revision
 	compactRev := r2.Header.Revision
 
-	// node.Compact takes the internal revision; the wire revision is +1.
-	if err := node.Compact(ctx, compactRev-1); err != nil {
+	if err := node.Compact(ctx, compactRev); err != nil {
 		t.Fatalf("Compact(%d): %v", compactRev, err)
 	}
 

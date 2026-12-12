@@ -256,8 +256,8 @@ func runEtcdWatchFailover(t *testing.T, gap, abrupt bool, drainPre, writePost in
 	writeCtx, writeCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer writeCancel()
 
-	// revToKey is keyed by etcd-wire revision (internal rev + 1) to match
-	// what clientv3 events carry.
+	// revToKey is keyed by etcd-wire revision, which for a database created
+	// on etcd's revision clock is the revision Put returns (#483).
 	revToKey := make(map[int64]string, totalPre)
 	var lastInternalPre int64
 	for i := 1; i <= totalPre; i++ {
@@ -266,7 +266,7 @@ func runEtcdWatchFailover(t *testing.T, gap, abrupt bool, drainPre, writePost in
 		if err != nil {
 			t.Fatalf("pre-failover Put %d: %v", i, err)
 		}
-		revToKey[rev+1] = key
+		revToKey[rev] = key
 		if rev > lastInternalPre {
 			lastInternalPre = rev
 		}
@@ -321,7 +321,7 @@ func runEtcdWatchFailover(t *testing.T, gap, abrupt bool, drainPre, writePost in
 		if err != nil {
 			t.Fatalf("post-failover Put %d: %v", i, err)
 		}
-		wireRev := rev + 1
+		wireRev := rev
 		revToKey[wireRev] = key
 		postRevs = append(postRevs, wireRev)
 	}

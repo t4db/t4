@@ -40,7 +40,7 @@ func (s *Server) Range(ctx context.Context, r *etcdserverpb.RangeRequest) (*etcd
 func (s *Server) rangeOnce(ctx context.Context, r *etcdserverpb.RangeRequest) (*etcdserverpb.RangeResponse, error) {
 	key := string(r.Key)
 	rangeEnd := string(r.RangeEnd)
-	readRev := fromEtcdRevision(r.Revision)
+	readRev := fromEtcdRevision(r.Revision, s.revBase())
 	// Like etcd, the header reports the current revision even for a read at
 	// an older one; clients that asked for a revision already know it.
 	header := s.header
@@ -74,7 +74,8 @@ func (s *Server) rangeOnce(ctx context.Context, r *etcdserverpb.RangeRequest) (*
 			return nil, rpctypes.ErrGRPCCompacted
 		}
 		if readRev == 0 {
-			// Wire revision 1 is the empty store before any write.
+			// Only on an older store's clock, where wire revision 1 is the
+			// empty store before any write and maps to 0, which reads HEAD.
 			return &etcdserverpb.RangeResponse{Header: header()}, nil
 		}
 	}
@@ -105,7 +106,7 @@ func (s *Server) rangeOnce(ctx context.Context, r *etcdserverpb.RangeRequest) (*
 		}
 		resp := &etcdserverpb.RangeResponse{Header: header()}
 		if kv != nil {
-			resp.Kvs = []*mvccpb.KeyValue{kvToProtoForRange(kv, r)}
+			resp.Kvs = []*mvccpb.KeyValue{kvToProtoForRange(kv, r, s.revBase())}
 			resp.Count = 1
 		}
 		return resp, nil
@@ -149,7 +150,7 @@ func (s *Server) rangeOnce(ctx context.Context, r *etcdserverpb.RangeRequest) (*
 		if err != nil {
 			return nil, kvError(err)
 		}
-		batch := newRangeBatch(all)
+		batch := newRangeBatch(all, s.revBase())
 		kvs := make([]*mvccpb.KeyValue, 0, len(all))
 		for _, kv := range all {
 			kvs = append(kvs, batch.rangeKV(kv, r))
@@ -199,7 +200,7 @@ func (s *Server) rangeOnce(ctx context.Context, r *etcdserverpb.RangeRequest) (*
 	}
 	var kvs []*mvccpb.KeyValue
 	if len(matched) > 0 {
-		batch := newRangeBatch(matched)
+		batch := newRangeBatch(matched, s.revBase())
 		kvs = make([]*mvccpb.KeyValue, 0, len(matched))
 		for _, kv := range matched {
 			kvs = append(kvs, batch.rangeKV(kv, r))
@@ -236,7 +237,7 @@ func (s *Server) Put(ctx context.Context, r *etcdserverpb.PutRequest) (*etcdserv
 			return nil, err
 		}
 		if prev != nil {
-			resp.PrevKv = kvToProto(prev)
+			resp.PrevKv = kvToProto(prev, s.revBase())
 		}
 	}
 
@@ -285,7 +286,7 @@ func (s *Server) DeleteRange(ctx context.Context, r *etcdserverpb.DeleteRangeReq
 				return nil, err
 			}
 			if prev != nil {
-				resp.PrevKvs = []*mvccpb.KeyValue{kvToProto(prev)}
+				resp.PrevKvs = []*mvccpb.KeyValue{kvToProto(prev, s.revBase())}
 			}
 		}
 		// A txn, not Node.Delete: when the key is absent only because a
@@ -359,7 +360,7 @@ func (s *Server) DeleteRange(ctx context.Context, r *etcdserverpb.DeleteRangeReq
 				continue
 			}
 			if r.PrevKv {
-				resp.PrevKvs = append(resp.PrevKvs, kvToProto(kv))
+				resp.PrevKvs = append(resp.PrevKvs, kvToProto(kv, s.revBase()))
 			}
 			resp.Deleted++
 		}
@@ -380,7 +381,7 @@ func (s *Server) Txn(ctx context.Context, r *etcdserverpb.TxnRequest) (*etcdserv
 	// Convert conditions.
 	conds := make([]t4.TxnCondition, 0, len(r.Compare))
 	for _, cmp := range r.Compare {
-		cond, err := convertCompare(cmp)
+		cond, err := convertCompare(cmp, s.revBase())
 		if err != nil {
 			return nil, err
 		}
@@ -388,11 +389,11 @@ func (s *Server) Txn(ctx context.Context, r *etcdserverpb.TxnRequest) (*etcdserv
 	}
 
 	// Convert both branches to t4 ops (write ops only).
-	successOps, err := convertWriteOps(r.Success, 0)
+	successOps, err := convertWriteOps(r.Success, 0, s.revBase())
 	if err != nil {
 		return nil, kvError(err)
 	}
-	failureOps, err := convertWriteOps(r.Failure, 0)
+	failureOps, err := convertWriteOps(r.Failure, 0, s.revBase())
 	if err != nil {
 		return nil, err
 	}
@@ -447,13 +448,17 @@ func (s *Server) Txn(ctx context.Context, r *etcdserverpb.TxnRequest) (*etcdserv
 
 // convertCompare converts a single etcd Compare into a t4 TxnCondition.
 // compareRevision maps the etcd wire revision on the right-hand side of a
-// ModRevision/CreateRevision compare onto t4's internal clock so the compare
-// gives etcd's answer. An absent key compares as 0 in both clocks, and a
-// present key's wire revision is its internal one plus 1 (see
-// toEtcdRevision), so wire revisions >= 2 map exactly. The others have no
-// internal equivalent and need care: wire 1 lies between "absent" and the
-// first real revision, and negative values lie below every key.
-func compareRevision(wire int64, result t4.TxnCondResult) int64 {
+// ModRevision/CreateRevision compare onto the store's clock so the compare
+// gives etcd's answer. On etcd's own clock (base 0) the two are the same. On
+// an older store's (base 1, see toEtcdRevision) an absent key compares as 0 in
+// both, and a present key's wire revision is its internal one plus 1, so wire
+// revisions >= 2 map exactly. The others have no internal equivalent and need
+// care: wire 1 lies between "absent" and the first real revision, and negative
+// values lie below every key.
+func compareRevision(wire int64, result t4.TxnCondResult, base int64) int64 {
+	if base == 0 {
+		return wire
+	}
 	switch {
 	case wire >= 2:
 		return wire - 1
@@ -472,7 +477,7 @@ func compareRevision(wire int64, result t4.TxnCondResult) int64 {
 	}
 }
 
-func convertCompare(cmp *etcdserverpb.Compare) (t4.TxnCondition, error) {
+func convertCompare(cmp *etcdserverpb.Compare, base int64) (t4.TxnCondition, error) {
 	if err := validateUserKey(string(cmp.Key)); err != nil {
 		return t4.TxnCondition{}, err
 	}
@@ -494,13 +499,13 @@ func convertCompare(cmp *etcdserverpb.Compare) (t4.TxnCondition, error) {
 	switch cmp.Target {
 	case etcdserverpb.Compare_MOD:
 		c.Target = t4.TxnCondMod
-		c.ModRevision = compareRevision(cmp.GetModRevision(), c.Result)
+		c.ModRevision = compareRevision(cmp.GetModRevision(), c.Result, base)
 	case etcdserverpb.Compare_VERSION:
 		c.Target = t4.TxnCondVersion
 		c.Version = cmp.GetVersion()
 	case etcdserverpb.Compare_CREATE:
 		c.Target = t4.TxnCondCreate
-		c.CreateRevision = compareRevision(cmp.GetCreateRevision(), c.Result)
+		c.CreateRevision = compareRevision(cmp.GetCreateRevision(), c.Result, base)
 	case etcdserverpb.Compare_VALUE:
 		c.Target = t4.TxnCondValue
 		c.Value = []byte(cmp.GetValue())
@@ -523,7 +528,7 @@ func convertCompare(cmp *etcdserverpb.Compare) (t4.TxnCondition, error) {
 // recurses over client input, and a request is bounded only by the message
 // size, so thousands of near-empty nested ops would otherwise exhaust the
 // stack before the core saw them.
-func convertWriteOps(ops []*etcdserverpb.RequestOp, depth int) ([]t4.TxnOp, error) {
+func convertWriteOps(ops []*etcdserverpb.RequestOp, depth int, base int64) ([]t4.TxnOp, error) {
 	if depth > t4.MaxTxnDepth {
 		return nil, rpctypes.ErrGRPCTooManyOps
 	}
@@ -553,7 +558,7 @@ func convertWriteOps(ops []*etcdserverpb.RequestOp, depth int) ([]t4.TxnOp, erro
 		case *etcdserverpb.RequestOp_RequestRange:
 			// Range ops are read-only; handled separately in buildTxnResponses.
 		case *etcdserverpb.RequestOp_RequestTxn:
-			sub, err := convertTxn(v.RequestTxn, depth+1)
+			sub, err := convertTxn(v.RequestTxn, depth+1, base)
 			if err != nil {
 				return nil, err
 			}
@@ -589,20 +594,20 @@ func validateBranchDeleteRange(key, rangeEnd string) error {
 // the same atomic step as the enclosing transaction's; its leases are
 // validated and guarded at the top level, so the returned request carries no
 // Guards of its own.
-func convertTxn(r *etcdserverpb.TxnRequest, depth int) (*t4.TxnRequest, error) {
+func convertTxn(r *etcdserverpb.TxnRequest, depth int, base int64) (*t4.TxnRequest, error) {
 	conds := make([]t4.TxnCondition, 0, len(r.Compare))
 	for _, cmp := range r.Compare {
-		cond, err := convertCompare(cmp)
+		cond, err := convertCompare(cmp, base)
 		if err != nil {
 			return nil, err
 		}
 		conds = append(conds, cond)
 	}
-	success, err := convertWriteOps(r.Success, depth)
+	success, err := convertWriteOps(r.Success, depth, base)
 	if err != nil {
 		return nil, err
 	}
-	failure, err := convertWriteOps(r.Failure, depth)
+	failure, err := convertWriteOps(r.Failure, depth, base)
 	if err != nil {
 		return nil, err
 	}
@@ -776,7 +781,7 @@ func (s *Server) txnRange(ctx context.Context, r *etcdserverpb.RangeRequest, sna
 	}
 
 	snap := proto.Clone(r).(*etcdserverpb.RangeRequest)
-	snap.Revision = toEtcdRevision(snapRev)
+	snap.Revision = toEtcdRevision(snapRev, s.revBase())
 	if len(touched) == 0 {
 		return s.Range(ctx, snap)
 	}
@@ -800,7 +805,7 @@ func (s *Server) txnRange(ctx context.Context, r *etcdserverpb.RangeRequest, sna
 		}
 	}
 	for _, k := range touched {
-		cur, err := s.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte(k), Revision: toEtcdRevision(commitRev), Serializable: r.Serializable})
+		cur, err := s.Range(ctx, &etcdserverpb.RangeRequest{Key: []byte(k), Revision: toEtcdRevision(commitRev, s.revBase()), Serializable: r.Serializable})
 		if err != nil {
 			return nil, err
 		}
@@ -829,7 +834,7 @@ func (s *Server) txnRange(ctx context.Context, r *etcdserverpb.RangeRequest, sna
 
 // Compact implements KVServer.Compact.
 func (s *Server) Compact(ctx context.Context, r *etcdserverpb.CompactionRequest) (*etcdserverpb.CompactionResponse, error) {
-	if err := s.node.Compact(ctx, fromEtcdRevision(r.Revision)); err != nil {
+	if err := s.node.Compact(ctx, fromEtcdRevision(r.Revision, s.revBase())); err != nil {
 		return nil, kvError(err)
 	}
 	return &etcdserverpb.CompactionResponse{Header: s.header()}, nil
@@ -897,8 +902,8 @@ func kvError(err error) error {
 	}
 }
 
-func kvToProtoForRange(kv *t4.KeyValue, r *etcdserverpb.RangeRequest) *mvccpb.KeyValue {
-	pb := kvToProto(kv)
+func kvToProtoForRange(kv *t4.KeyValue, r *etcdserverpb.RangeRequest, base int64) *mvccpb.KeyValue {
+	pb := kvToProto(kv, base)
 	if r.KeysOnly {
 		applyKeysOnly(pb, r)
 	}

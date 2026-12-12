@@ -17,8 +17,8 @@ func TestProtoBatchMatchesSingleConversion(t *testing.T) {
 		name  string
 		batch func([]*t4.KeyValue) *protoBatch
 	}{
-		{"range", newRangeBatch},
-		{"watch", func([]*t4.KeyValue) *protoBatch { return newProtoBatch(1, watchProtoChunkMax) }},
+		{"range", func(kvs []*t4.KeyValue) *protoBatch { return newRangeBatch(kvs, 0) }},
+		{"watch", func([]*t4.KeyValue) *protoBatch { return newProtoBatch(1, watchProtoChunkMax, 0) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var kvs []*t4.KeyValue
@@ -38,7 +38,7 @@ func TestProtoBatchMatchesSingleConversion(t *testing.T) {
 				got[i] = b.kv(kv)
 			}
 			for i, kv := range kvs {
-				want := kvToProto(kv)
+				want := kvToProto(kv, 0)
 				if string(got[i].Key) != string(want.Key) || string(got[i].Value) != string(want.Value) ||
 					got[i].ModRevision != want.ModRevision || got[i].CreateRevision != want.CreateRevision ||
 					got[i].Version != want.Version || got[i].Lease != want.Lease {
@@ -61,18 +61,18 @@ func TestProtoBatchMatchesSingleConversion(t *testing.T) {
 // put carries the full KeyValue, a delete a tombstone with only the key and
 // revision, and PrevKv when present.
 func TestProtoBatchEvents(t *testing.T) {
-	b := newProtoBatch(1, watchProtoChunkMax)
+	b := newProtoBatch(1, watchProtoChunkMax, 0)
 	prev := &t4.KeyValue{Key: "/k", Value: []byte("old"), Revision: 5, CreateRevision: 3, Version: 2}
 	put := b.event(t4.Event{Type: t4.EventPut, KV: &t4.KeyValue{Key: "/k", Value: []byte("new"), Revision: 6, CreateRevision: 3, Version: 3}, PrevKV: prev})
 	del := b.event(t4.Event{Type: t4.EventDelete, KV: &t4.KeyValue{Key: "/k", Value: []byte("ignored"), Revision: 7, CreateRevision: 3, Version: 4}, PrevKV: prev})
 
-	if put.Type != mvccpb.PUT || string(put.Kv.Value) != "new" || put.Kv.Version != 3 || put.Kv.ModRevision != toEtcdRevision(6) {
+	if put.Type != mvccpb.PUT || string(put.Kv.Value) != "new" || put.Kv.Version != 3 || put.Kv.ModRevision != toEtcdRevision(6, 0) {
 		t.Errorf("put event = %v", put)
 	}
 	if put.PrevKv == nil || string(put.PrevKv.Value) != "old" {
 		t.Errorf("put PrevKv = %v", put.PrevKv)
 	}
-	if del.Type != mvccpb.DELETE || string(del.Kv.Key) != "/k" || del.Kv.ModRevision != toEtcdRevision(7) ||
+	if del.Type != mvccpb.DELETE || string(del.Kv.Key) != "/k" || del.Kv.ModRevision != toEtcdRevision(7, 0) ||
 		del.Kv.Value != nil || del.Kv.Version != 0 || del.Kv.CreateRevision != 0 {
 		t.Errorf("delete tombstone = %v", del.Kv)
 	}

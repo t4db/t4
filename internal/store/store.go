@@ -35,6 +35,11 @@ var (
 	ErrFutureRevision = errors.New("store: required revision is a future revision")
 )
 
+// InitialRevision is the revision of a store that has never been written to.
+// etcd reserves revision 1 for the empty datastore (revision 0 means "latest"
+// in a request), so the first write lands at revision 2.
+const InitialRevision = 1
+
 // Store is the Pebble-backed state machine.
 //
 // The key space is described in keys.go. WAL entries are applied in order;
@@ -50,6 +55,13 @@ type Store struct {
 	currentRev int64
 	compactRev int64
 	lastSeq    int64
+	// etcdClock is set when this store's revision clock reserves revision 1
+	// for the store before any write (#483). Read from metaCurrentRevKey on
+	// open, decided by the first entry an empty store applies, and written
+	// back by every batch. A store that is still empty can flip to the older
+	// clock while readers run — replaying the WAL of a leader that used it —
+	// so it is read atomically.
+	etcdClock atomic.Bool
 	// lastTerm is the term of the entry at lastSeq (see position.go).
 	lastTerm atomic.Uint64
 
@@ -262,7 +274,9 @@ func OpenMem() (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: open in-memory pebble: %w", err)
 	}
-	return &Store{db: db, notify: make(chan struct{}), closed: make(chan struct{})}, nil
+	s := &Store{db: db, currentRev: InitialRevision, notify: make(chan struct{}), closed: make(chan struct{})}
+	s.etcdClock.Store(true)
+	return s, nil
 }
 
 // loadMeta reads the compact and current revisions from Pebble.
@@ -309,6 +323,7 @@ func (s *Store) loadMeta() error {
 	v, closer, err = s.db.Get(metaCurrentRevKey)
 	if err == nil {
 		s.currentRev = decodeRev(v)
+		s.etcdClock.Store(hasEtcdClock(v))
 		closer.Close()
 		if s.lastSeq < s.currentRev {
 			s.lastSeq = s.currentRev
@@ -333,6 +348,12 @@ func (s *Store) loadMeta() error {
 	}
 	if s.lastSeq < s.currentRev {
 		s.lastSeq = s.currentRev
+	}
+	if s.currentRev == 0 && s.lastSeq == 0 {
+		// Nothing has ever been applied here, so this store starts on etcd's
+		// clock. A store with entries but no flag kept the older one.
+		s.currentRev = InitialRevision
+		s.etcdClock.Store(true)
 	}
 	return nil
 }
@@ -375,6 +396,27 @@ func (s *Store) Flush() error { return s.db.Flush() }
 
 // CurrentRevision returns the latest applied revision.
 func (s *Store) CurrentRevision() int64 { return atomic.LoadInt64(&s.currentRev) }
+
+// RevisionBase is what the etcd API adds to this store's revisions: 0 when the
+// clock reserves revision 1 for the store before any write, as etcd's does, and
+// 1 for a store written before it did, whose first write took revision 1
+// (#483). Shifting only that store's API surface keeps the wire revisions it
+// served before the upgrade. Once databases created before v1.8 are out of
+// support, the base, the flag it reads and the shift in etcd/ all go away and
+// every store reads as etcd's clock.
+func (s *Store) RevisionBase() int64 {
+	if s.etcdClock.Load() {
+		return 0
+	}
+	return 1
+}
+
+// HasWrites reports whether any write has been applied to this store. Before
+// the first one its revision sits where the empty state does: InitialRevision
+// on etcd's clock, 0 on the clock of a store written before #483.
+func (s *Store) HasWrites() bool {
+	return s.CurrentRevision() > InitialRevision-s.RevisionBase()
+}
 
 // CompactRevision returns the oldest revision still available.
 func (s *Store) CompactRevision() int64 { return atomic.LoadInt64(&s.compactRev) }
@@ -596,7 +638,8 @@ func (s *Store) commitBatch(b *pebble.Batch, maxRev, maxSeq int64, tip Position,
 		return err
 	}
 	if maxRev > 0 {
-		if err := b.Set(metaCurrentRevKey, encodeCurrentRev(maxRev), pebble.NoSync); err != nil {
+		// applyEntryRev has already settled the clock for this batch.
+		if err := b.Set(metaCurrentRevKey, encodeCurrentRev(maxRev, s.etcdClock.Load()), pebble.NoSync); err != nil {
 			_ = b.Close()
 			return fmt.Errorf("store: set current rev: %w", err)
 		}
@@ -643,6 +686,16 @@ func (s *Store) commitBatch(b *pebble.Batch, maxRev, maxSeq int64, tip Position,
 	return nil
 }
 
+// recoveredRev is the highest revision this store has applied, or 0 when it
+// has applied nothing: a WAL an older binary wrote starts at revision 1, which
+// a store sitting at InitialRevision must not read as a rewrite of its own.
+func (s *Store) recoveredRev() int64 {
+	if !s.HasWrites() {
+		return 0
+	}
+	return s.CurrentRevision()
+}
+
 // errRevisionRewrite reports a recovered entry at a revision the store
 // already holds.
 var errRevisionRewrite = errors.New("store: entry rewrites an applied revision")
@@ -662,7 +715,7 @@ var errRevisionRewrite = errors.New("store: entry rewrites an applied revision")
 // backlog of any size fits: Pebble refuses a batch past 4 GB (#474).
 // Watchers and readers may see a prefix of entries applied.
 func (s *Store) Recover(entries []wal.Entry) error {
-	appliedRev := s.CurrentRevision()
+	appliedRev := s.recoveredRev()
 	for i := range entries {
 		e := &entries[i]
 		if e.Op == wal.OpCompact || !e.ConsumesRevision() {
@@ -700,7 +753,7 @@ func (s *Store) recoverBatch(entries []wal.Entry) error {
 	var la leaseApply
 	ring := s.hist.Load()
 	var hist histBatch
-	appliedRev := s.CurrentRevision()
+	appliedRev := s.recoveredRev()
 	for i := range entries {
 		e := &entries[i]
 		if seq := e.Sequence(); seq > maxSeq {
@@ -756,6 +809,14 @@ func (s *Store) applyEntry(b *pebble.Batch, la *leaseApply, e *wal.Entry) error 
 // applyEntryRev writes e into b and reports whether e consumes a revision,
 // from the transaction payload it decodes anyway rather than a separate scan.
 func (s *Store) applyEntryRev(b *pebble.Batch, la *leaseApply, e *wal.Entry) (consumesRev bool, err error) {
+	if e.Revision == InitialRevision && !s.HasWrites() && e.ConsumesRevision() {
+		// Only a node on the older clock assigns revision 1, since this one
+		// reserves it for the store before any write (#483). An entry at it
+		// says which clock the data is on, whatever this store assumed when it
+		// opened empty. Checked while the store holds no write, so a replay of
+		// a whole older WAL settles it on its first entry.
+		s.etcdClock.Store(false)
+	}
 	switch e.Op {
 	case wal.OpTxn:
 		return s.applyTxnEntry(b, la, e)
@@ -1316,7 +1377,8 @@ func (s *Store) ExistsAt(key string, revision int64) (bool, error) {
 
 func (s *Store) resolveReadRevision(revision int64) (int64, error) {
 	currentRev := atomic.LoadInt64(&s.currentRev)
-	if revision == 0 {
+	if revision <= 0 {
+		// Like etcd, any revision at or below 0 reads the current state.
 		return currentRev, nil
 	}
 	// etcd convention: Compact(N) preserves data at rev=N; only reads

@@ -294,6 +294,10 @@ func (s *Server) Register(srv *grpc.Server) {
 	reflection.Register(srv)
 }
 
+// revBase is what this node's revisions are shifted by on the wire; it is
+// 0 for every store created since #483. See t4.Node.RevisionBase.
+func (s *Server) revBase() int64 { return s.node.RevisionBase() }
+
 // header builds a ResponseHeader from the current node state.
 //
 // Revision is the wire revision, not the internal t4 clock: see toEtcdRevision.
@@ -316,28 +320,30 @@ func (s *Server) headerAt(rev int64) *etcdserverpb.ResponseHeader {
 	return &etcdserverpb.ResponseHeader{
 		ClusterId: 1,
 		MemberId:  1,
-		Revision:  toEtcdRevision(rev),
+		Revision:  toEtcdRevision(rev, s.revBase()),
 		RaftTerm:  1,
 	}
 }
 
-// toEtcdRevision maps t4's internal revision clock to the etcd wire revision.
+// toEtcdRevision maps a t4 revision to the etcd wire revision by adding the
+// store's revision base (0 or 1; see t4.Node.RevisionBase).
 //
-// T4's native store starts at revision 0. Kubernetes rejects list responses with
-// resourceVersion=0, while etcd presents a non-zero revision even before user
-// writes. Keep the native clock unchanged and shift only the etcd API surface.
-func toEtcdRevision(rev int64) int64 {
-	return rev + 1
+// A store created before T4 reserved revision 1 for the state before any write
+// took revision 1 for its first write, and the etcd API presented it as 2.
+// Shifting that store's API surface by 1 keeps every wire revision it served
+// before the upgrade. A store on etcd's own clock needs no shift.
+func toEtcdRevision(rev, base int64) int64 {
+	return rev + base
 }
 
-// fromEtcdRevision maps non-zero etcd wire revisions back to t4's internal
-// revision clock. Revision 0 is a sentinel in etcd comparisons for absent keys,
-// not a real storage revision, so it stays 0.
-func fromEtcdRevision(rev int64) int64 {
+// fromEtcdRevision maps non-zero etcd wire revisions back to t4's revision
+// clock. Revision 0 is a sentinel in etcd comparisons for absent keys, not a
+// real storage revision, so it stays 0.
+func fromEtcdRevision(rev, base int64) int64 {
 	if rev <= 0 {
 		return 0
 	}
-	return rev - 1
+	return rev - base
 }
 
 // kvToProto converts a t4 KeyValue to the etcd wire format.
@@ -345,22 +351,22 @@ func fromEtcdRevision(rev int64) int64 {
 // ModRevision and CreateRevision are wire revisions (see toEtcdRevision); they
 // must match the header revision produced by header() for the same underlying
 // state so that clients comparing header rev to KV rev see a consistent world.
-func kvToProto(kv *t4.KeyValue) *mvccpb.KeyValue {
+func kvToProto(kv *t4.KeyValue, base int64) *mvccpb.KeyValue {
 	pb := &mvccpb.KeyValue{}
-	fillKV(pb, kv, []byte(kv.Key))
+	fillKV(pb, kv, []byte(kv.Key), base)
 	return pb
 }
 
 // fillKV sets pb from kv, with key holding kv.Key's bytes.
-func fillKV(pb *mvccpb.KeyValue, kv *t4.KeyValue, key []byte) {
+func fillKV(pb *mvccpb.KeyValue, kv *t4.KeyValue, key []byte, base int64) {
 	version := kv.Version
 	if version <= 0 {
 		version = 1
 	}
 	pb.Key = key
 	pb.Value = kv.Value
-	pb.ModRevision = toEtcdRevision(kv.Revision)
-	pb.CreateRevision = toEtcdRevision(kv.CreateRevision)
+	pb.ModRevision = toEtcdRevision(kv.Revision, base)
+	pb.CreateRevision = toEtcdRevision(kv.CreateRevision, base)
 	pb.Lease = kv.Lease
 	pb.Version = version
 }
@@ -372,6 +378,7 @@ func fillKV(pb *mvccpb.KeyValue, kv *t4.KeyValue, key []byte) {
 // freed once none of its messages is referenced. Values are referenced, not
 // copied, as in kvToProto. Not safe for concurrent use.
 type protoBatch struct {
+	revBase  int64 // see toEtcdRevision
 	kvs      []mvccpb.KeyValue
 	events   []mvccpb.Event
 	keys     []byte
@@ -386,18 +393,18 @@ const protoKeyBytes = 64
 
 // newProtoBatch returns a batch whose first chunks hold hint messages,
 // growing by doubling up to maxChunk messages per chunk.
-func newProtoBatch(hint, maxChunk int) *protoBatch {
+func newProtoBatch(hint, maxChunk int, base int64) *protoBatch {
 	first := min(max(hint, 1), maxChunk)
-	return &protoBatch{kvChunk: first / 2, evChunk: first / 2, maxChunk: maxChunk}
+	return &protoBatch{revBase: base, kvChunk: first / 2, evChunk: first / 2, maxChunk: maxChunk}
 }
 
 // newRangeBatch returns a batch sized for exactly the given KeyValues.
-func newRangeBatch(kvs []*t4.KeyValue) *protoBatch {
+func newRangeBatch(kvs []*t4.KeyValue, base int64) *protoBatch {
 	var keyBytes int
 	for _, kv := range kvs {
 		keyBytes += len(kv.Key)
 	}
-	b := &protoBatch{maxChunk: rangeProtoChunkMax}
+	b := &protoBatch{revBase: base, maxChunk: rangeProtoChunkMax}
 	if len(kvs) > 0 {
 		b.kvs = make([]mvccpb.KeyValue, len(kvs))
 		b.kvChunk = len(kvs)
@@ -448,7 +455,7 @@ func (b *protoBatch) key(k string) []byte {
 // kv is kvToProto building from the batch.
 func (b *protoBatch) kv(kv *t4.KeyValue) *mvccpb.KeyValue {
 	pb := b.nextKV()
-	fillKV(pb, kv, b.key(kv.Key))
+	fillKV(pb, kv, b.key(kv.Key), b.revBase)
 	return pb
 }
 
@@ -461,7 +468,7 @@ func (b *protoBatch) event(e t4.Event) *mvccpb.Event {
 		// revision of the delete. The deleted value's metadata is in PrevKv.
 		ev.Kv = b.nextKV()
 		ev.Kv.Key = b.key(e.KV.Key)
-		ev.Kv.ModRevision = toEtcdRevision(e.KV.Revision)
+		ev.Kv.ModRevision = toEtcdRevision(e.KV.Revision, b.revBase)
 	} else {
 		ev.Type = mvccpb.PUT
 		ev.Kv = b.kv(e.KV)
@@ -533,7 +540,7 @@ func (s *Server) Status(_ context.Context, _ *etcdserverpb.StatusRequest) (*etcd
 	if s.node.IsLeader() {
 		leader = 1
 	}
-	etcdRev := toEtcdRevision(rev)
+	etcdRev := toEtcdRevision(rev, s.revBase())
 	return &etcdserverpb.StatusResponse{
 		Header:           s.header(),
 		Version:          emulatedETCDVersion,
@@ -560,20 +567,20 @@ func (s *Server) Hash(_ context.Context, _ *etcdserverpb.HashRequest) (*etcdserv
 // clients can check that replicas agree, as etcd members are checked. The
 // hash is comparable between T4 nodes only, not with etcd's.
 func (s *Server) HashKV(_ context.Context, r *etcdserverpb.HashKVRequest) (*etcdserverpb.HashKVResponse, error) {
-	h, err := s.node.HashKV(fromEtcdRevision(r.Revision))
+	h, err := s.node.HashKV(fromEtcdRevision(r.Revision, s.revBase()))
 	if err != nil {
 		return nil, kvError(err)
 	}
 	// Like etcd, a store that was never compacted reports -1.
 	compactRev := int64(-1)
 	if h.CompactRevision > 0 {
-		compactRev = toEtcdRevision(h.CompactRevision)
+		compactRev = toEtcdRevision(h.CompactRevision, s.revBase())
 	}
 	return &etcdserverpb.HashKVResponse{
 		Header:          s.headerAt(h.CurrentRevision),
 		Hash:            h.Hash,
 		CompactRevision: compactRev,
-		HashRevision:    toEtcdRevision(h.Revision),
+		HashRevision:    toEtcdRevision(h.Revision, s.revBase()),
 	}, nil
 }
 func (s *Server) Snapshot(_ *etcdserverpb.SnapshotRequest, _ etcdserverpb.Maintenance_SnapshotServer) error {
