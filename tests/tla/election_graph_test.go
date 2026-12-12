@@ -3,6 +3,7 @@ package tla_test
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -161,7 +162,12 @@ func replayElection(t *testing.T, path []graphState) {
 		default:
 			t.Fatalf("unknown election operation: %+v", call)
 		}
-		if err != nil || won != next.won {
+		// A write the lock's fence refuses is a refusal, not a fault: the
+		// model has it as an attempt that does not win (#484).
+		if err != nil && !errors.Is(err, election.ErrBehindFence) {
+			t.Fatalf("step %d: err=%v; trace=%+v", i, err, path)
+		}
+		if won != next.won {
 			t.Fatalf("step %d: won=%t err=%v, want won=%t; trace=%+v", i, won, err, next.won, path)
 		}
 		if err := assertSnapshot(rec, next.lock); err != nil {

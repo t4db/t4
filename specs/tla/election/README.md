@@ -1,7 +1,10 @@
 # Election lock model
 
 The model covers startup acquisition and takeover through `internal/election.Lock`.
-It includes refused attempts and their effect on the stored lock. The fence
+It includes refused attempts and their effect on the stored lock. No write may
+lower the fence the lock records, whoever writes it: `FenceNeverRegresses`.
+Without that, the model admits a node reclaiming its own lock below what it had
+acknowledged, which is how acknowledged writes were lost (#484). The fence
 can use a legacy committed revision or a WAL position ordered by term and
 sequence. The caller supplies whether the previous lock has expired.
 

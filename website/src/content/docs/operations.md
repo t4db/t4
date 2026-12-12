@@ -200,6 +200,12 @@ t4 run \
 - Before acknowledging a write the leader makes sure no node lacking it can win an election: every connected follower
   has it, or the committed revision recorded in the lock covers it (one extra lock write when a follower leaves or
   falls more than 1 s behind).
+- **No lock write ever lowers that recorded position.** A node restarting with a data directory that lost writes —
+  replaced disk, or a crash that dropped WAL segments — finds its own lock recording more than it holds, and refuses
+  to reclaim it. It waits up to 30 s for a node that does hold those writes to take over and then follows it, catching
+  up from its stream. If none does, startup fails with the two positions in the message rather than serving without
+  the writes. Accepting their loss is an explicit operator step: delete the `leader-lock` object, and the node will
+  take leadership at the position it has.
 - Writes sent to a follower are automatically forwarded to the current leader and the result is returned to the caller.
 
 Leader election uses atomic conditional PUT (`If-None-Match`/`If-Match` on the `leader-lock` object). A healthy cluster
