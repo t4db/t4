@@ -9,6 +9,21 @@ What operators need to know to move a running T4 deployment from one v1.x releas
 - Default values listed in the [defaults table](v1-compatibility.md#configuration) do not change across v1.x unless explicitly documented as tuning guidance.
 - The revisions a data directory serves on the etcd API do not change when a newer binary opens it. Since v1.8 a *newly created* database numbers revisions as etcd does — revision 1 is the state before any write, the first write takes 2 — which makes the Go API's revisions the ones the etcd API reports. A database created before v1.8 took revision 1 for its first write and keeps that numbering for life; its etcd API adds 1, as it always did, and its Go API stays one below the wire (`Node.RevisionBase()` reports the difference). An older binary reading a database created by v1.8 or later reports every revision one *above* what this one does — revisions never go backwards, but a downgrade shifts them.
 
+### Databases created by v1.8.0
+
+v1.8.0 recorded which revision clock a database is on only as a flag on a Pebble key that the write path writes without
+syncing, so a hard kill (SIGKILL, OOM, power loss) could lose it. A node that came back without it fell back to the
+older clock and then reported every revision one *above* the rest of the cluster — on reads, watch events and
+transaction comparisons alike — silently, for as long as it ran. Watchers served by such a node saw an event duplicated
+or skipped at a resume boundary. The shift was confined to what that node reported: store revisions and WAL entries are
+absolute, so a demoted node wrote nothing wrong and could not pass the shift to a healthy node, even as leader.
+
+Since v1.8.1 the clock is recorded in its own key, written once with a sync at the first write, and opening a database
+created by v1.8.0 records it from what that database still holds. Upgrade before a node is hard-killed and the state
+cannot arise. A node that was *already* demoted cannot be identified from its own data — compare `Node.RevisionBase()`,
+or the revisions each node reports for the same key, across the cluster; a node that disagrees by one needs its data
+directory replaced and resynced.
+
 ## What fails closed
 
 These are the failure modes the binary refuses rather than silently corrupting state. They protect against an unsupervised downgrade onto data the older binary cannot interpret. None of them is recoverable without action; the binary exits with a clear error and the cluster's other nodes (if any) keep serving.

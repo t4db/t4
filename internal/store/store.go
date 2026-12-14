@@ -62,6 +62,9 @@ type Store struct {
 	// clock while readers run — replaying the WAL of a leader that used it —
 	// so it is read atomically.
 	etcdClock atomic.Bool
+	// clockMarked is whether metaClockKey is already on disk, so the commit
+	// path can skip the check once it is.
+	clockMarked atomic.Bool
 	// lastTerm is the term of the entry at lastSeq (see position.go).
 	lastTerm atomic.Uint64
 
@@ -233,6 +236,13 @@ func Open(dir string, log logger, extraOpts ...func(*pebble.Options)) (*Store, e
 				_ = db.Close()
 				return nil, err
 			}
+			// After ensureLeaseIdx: the marker must not stand in for
+			// metaCurrentRevKey while that key still decides whether the
+			// lease index needs rebuilding.
+			if err := s.persistClock(); err != nil {
+				_ = db.Close()
+				return nil, err
+			}
 			return s, nil
 		}
 		if !isPebbleLockError(err) || time.Now().After(deadline) {
@@ -279,6 +289,41 @@ func OpenMem() (*Store, error) {
 	return s, nil
 }
 
+// hasKey reports whether k is present.
+func (s *Store) hasKey(k []byte) (bool, error) {
+	_, closer, err := s.db.Get(k)
+	switch {
+	case err == nil:
+		_ = closer.Close()
+		return true, nil
+	case errors.Is(err, pebble.ErrNotFound):
+		return false, nil
+	default:
+		return false, fmt.Errorf("store: read %q: %w", k, err)
+	}
+}
+
+// persistClock writes the durable clock marker for a store already known to
+// be on etcd's clock, so that losing metaCurrentRevKey can no longer demote
+// it to the older one (#491). It is called only where that is known from a
+// record this store still holds, never inferred: a store whose flag is
+// already gone is left alone rather than guessed at, since guessing wrong in
+// the other direction would lower the revisions an older database serves.
+func (s *Store) persistClock() error {
+	// Which clock a store is on is not settled until it holds a write: a
+	// store that opens empty assumes etcd's and only learns otherwise from
+	// the first entry of an older WAL it replays (applyEntryRev). Marking it
+	// before then would pin the assumption and outlive the correction.
+	if !s.etcdClock.Load() || !s.HasWrites() || s.clockMarked.Load() {
+		return nil
+	}
+	if err := s.db.Set(metaClockKey, []byte{etcdClockFlag}, pebble.Sync); err != nil {
+		return fmt.Errorf("store: persist revision clock: %w", err)
+	}
+	s.clockMarked.Store(true)
+	return nil
+}
+
 // loadMeta reads the compact and current revisions from Pebble.
 //
 // currentRev is stored explicitly in metaCurrentRevKey (written by Apply and
@@ -287,6 +332,17 @@ func OpenMem() (*Store, error) {
 // in a checkpoint was a compaction. Older stores without the meta key fall back
 // to scanning log entries for backward compatibility.
 func (s *Store) loadMeta() error {
+	// The durable clock marker, where there is one, is the authority: it is
+	// synced once at creation and survives what metaCurrentRevKey may not.
+	// Its absence settles nothing, so the flag on metaCurrentRevKey still
+	// answers for every store created before the marker existed (#491).
+	clockMarked, err := s.hasKey(metaClockKey)
+	if err != nil {
+		return err
+	}
+	s.clockMarked.Store(clockMarked)
+	s.etcdClock.Store(clockMarked)
+
 	// Read compact revision.
 	v, closer, err := s.db.Get(metaCompactKey)
 	if err == nil {
@@ -323,7 +379,9 @@ func (s *Store) loadMeta() error {
 	v, closer, err = s.db.Get(metaCurrentRevKey)
 	if err == nil {
 		s.currentRev = decodeRev(v)
-		s.etcdClock.Store(hasEtcdClock(v))
+		if !clockMarked {
+			s.etcdClock.Store(hasEtcdClock(v))
+		}
 		closer.Close()
 		if s.lastSeq < s.currentRev {
 			s.lastSeq = s.currentRev
@@ -683,6 +741,13 @@ func (s *Store) commitBatch(b *pebble.Batch, maxRev, maxSeq int64, tip Position,
 		}
 		s.posMu.Unlock()
 	}
+	// The first committed write settles the clock, so record it durably now
+	// rather than at the next open, which a hard kill may precede (#491).
+	// Best-effort on this path: the batch is already committed, so failing
+	// here would report a committed apply as failed and skip waking its
+	// watchers. Open retries the write, and until it lands the store behaves
+	// as it did before the marker existed.
+	_ = s.persistClock()
 	return nil
 }
 
