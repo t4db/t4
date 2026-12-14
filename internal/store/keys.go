@@ -38,6 +38,16 @@ var (
 	// metaCurrentRevKey after Compact entries (which consume a sequence but
 	// not a revision).
 	metaLastSeqKey = []byte{prefixMeta, 's', 'e', 'q'}
+	// metaClockKey records that this store is on etcd's revision clock. The
+	// same fact rides on metaCurrentRevKey as etcdClockFlag, but that key is
+	// written NoSync on every Apply, so a hard kill can lose it; a store that
+	// comes back without it falls back to the older clock and then reports
+	// every revision one above the rest of the cluster, silently, for as long
+	// as it runs (#491). This key is written once with Sync and never
+	// rewritten, because which clock a store is on is fixed when it is
+	// created. Its absence means nothing on its own: stores created before it
+	// existed carry the flag on metaCurrentRevKey alone.
+	metaClockKey = []byte{prefixMeta, 'c', 'l', 'k'}
 
 	revisionSamplePrefix = []byte{prefixMeta, 'r', 't'}
 	revisionSampleLower  = []byte{prefixMeta, 'r', 't'}
