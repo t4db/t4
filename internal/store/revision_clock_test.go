@@ -54,7 +54,7 @@ func TestEtcdClockSurvivesLostCurrentRevKey(t *testing.T) {
 	})
 
 	s2 := openAt(t, dir)
-	defer s2.Close()
+	defer func() { _ = s2.Close() }()
 	if base := s2.RevisionBase(); base != 0 {
 		t.Fatalf("RevisionBase after losing metaCurrentRevKey = %d, want 0: this node would report every revision %d above the rest of the cluster", base, base)
 	}
@@ -87,7 +87,7 @@ func TestOlderClockStoreKeepsItsClock(t *testing.T) {
 	})
 
 	s2 := openAt(t, dir)
-	defer s2.Close()
+	defer func() { _ = s2.Close() }()
 	if base := s2.RevisionBase(); base != 1 {
 		t.Fatalf("RevisionBase of a pre-#485 store = %d, want 1: its etcd API would drop every revision by %d", base, 1-base)
 	}
@@ -115,7 +115,7 @@ func TestExistingEtcdClockStoreGainsDurableMarker(t *testing.T) {
 	})
 
 	s2 := openAt(t, dir)
-	defer s2.Close()
+	defer func() { _ = s2.Close() }()
 	if base := s2.RevisionBase(); base != 0 {
 		t.Fatalf("RevisionBase = %d, want 0", base)
 	}
