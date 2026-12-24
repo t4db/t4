@@ -59,7 +59,7 @@ var errFollowerStalled = status.Error(codes.Unavailable, "follower stopped ackno
 type member struct {
 	connected  bool
 	heartbeats bool      // the current or last stream exchanges heartbeats
-	lastHeard  time.Time // last heartbeat or ACK on the current stream; zero until the first
+	lastHeard  time.Time // the current stream's opening, or its last heartbeat or ACK since
 	departedAt time.Time // when the last stream ended; zero while connected
 	graceful   bool      // the last stream ended with a GoodBye
 	baseSeq    int64     // the follower had every entry up to this when its stream opened
@@ -387,7 +387,7 @@ func (s *Server) SlowSafe(now time.Time, recent, departedWindow time.Duration) b
 	defer s.mu.Unlock()
 	for _, m := range s.members {
 		if m.connected {
-			if !m.heartbeats || m.lastHeard.IsZero() || now.Sub(m.lastHeard) > recent {
+			if !m.heartbeats || now.Sub(m.lastHeard) > recent {
 				return false
 			}
 		} else if !m.graceful && now.Sub(m.departedAt) < departedWindow {
@@ -685,7 +685,10 @@ func (s *Server) Follow(req *FollowRequest, stream WalStream_FollowServer) error
 	if m.promised == nil {
 		m.promised = new(atomic.Int64)
 	}
-	*m = member{connected: true, heartbeats: req.Heartbeats, baseSeq: req.FromRevision - 1, lastAck: m.lastAck, visible: req.Visible, promised: m.promised}
+	// The request is itself word from the follower: counting it as heard keeps
+	// a joining follower from taking the leader out of slow mode, which would
+	// cut its lease back to fastTTL from a renewal that may be long past (#493).
+	*m = member{connected: true, heartbeats: req.Heartbeats, lastHeard: time.Now(), baseSeq: req.FromRevision - 1, lastAck: m.lastAck, visible: req.Visible, promised: m.promised}
 	term, visible := s.term, s.visibleSeq
 	var maxSent int64
 	if len(snapshot) > 0 {
